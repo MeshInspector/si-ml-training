@@ -1,0 +1,529 @@
+preprocessing:
+  num_teeth: 32
+  # Surface samples per tooth. Keep the preprocessing and model counts aligned.
+  num_points: 1024
+  # Use farthest-point sampling to spread samples across the tooth surface.
+  use_fps: false
+  max_candidates_fps: null
+  # When use_fps is true, a random starting point can change the sampled surface points across runs.
+  random_start_fps: false
+  center_each_tooth: true
+  normalize: true
+  normalization_method: current
+  normalization_mode: fixed
+  # Shared normalization scale when fixed scaling is selected. Reuse this scale for evaluation.
+  fixed_scale: 80.0
+  tooth_ids_order: null
+  direction_orthonorm_mode: 'off'
+  direction_unit_norm: false
+  direction_eps_norm: 1.0e-06
+  direction_eps_orth: 0.0001
+  direction_on_fail: zero
+  direction_anisotropic_policy: forbid
+model:
+  num_teeth: 32
+  num_points: 1024
+  encoder_dim: 512
+  pointnext_sa1_npoint: 256
+  pointnext_sa2_npoint: 64
+  pointnext_k_neighbors: 32
+  pointnext_stage_dims:
+  - 128
+  - 256
+  pointnext_blocks_per_stage:
+  - 3
+  - 3
+  pointnext_expansion_ratio: 4.0
+  pointnext_dropout: 0.1
+  # Width of each tooth token inside the decoder.
+  d_model: 256
+  n_heads: 8
+  depth: 4
+  decoder_mode: jaw_local_global
+  global_depth: 4
+  global_attention_mode: spatial_bias
+  # Execution order of global and cross-jaw blocks. Changing it changes the model contract.
+  decoder_block_schedule:
+  - cross_jaw
+  - global
+  - global
+  - global
+  - global
+  - cross_jaw
+  spatial_bias_feature_mode: dist_only
+  spatial_bias_hidden: 16
+  spatial_bias_init_scale: 0.0
+  use_jaw_tokens: true
+  jaw_token_init_mode: pooled_plus_learned
+  jaw_tokens_to_heads: true
+  jaw_token_head_fusion: concat
+  use_bite_features: false
+  bite_feature_mode: signed_cm_delta
+  bite_feature_hidden: 128
+  use_cross_jaw_attention: true
+  cross_jaw_num_blocks: 2
+  cross_jaw_num_heads: 4
+  cross_jaw_d_ff: 512
+  cross_jaw_dropout: 0.0
+  cross_jaw_use_distance_bias: true
+  cross_jaw_alpha_init: 0.0
+  cross_jaw_bias_alpha_init: -1.0
+  cross_jaw_bias_mlp_hidden: 32
+  cross_jaw_bias_feature_mode: dist_h_v_decomposed
+  # normal allows locked teeth to query the opposite arch; key_value_only retains them as context without updating them as queries.
+  cross_jaw_locked_query_mode: key_value_only
+  # none disables graph updates; replace_cross_jaw substitutes graph interaction; post_decoder_residual adds a graph update after decoding.
+  tooth_graph_integration_mode: none
+  tooth_graph_layers: 2
+  tooth_graph_hidden: 256
+  tooth_graph_dropout: 0.1
+  # opposite_only builds opposing-jaw edges; multiscale adds other neighborhoods. Applies when graph integration is enabled.
+  tooth_graph_edge_mode: opposite_only
+  tooth_graph_opposite_k: 2
+  tooth_graph_same_jaw_local_k: 2
+  tooth_graph_knn_k: 4
+  tooth_graph_gate_init: -2.0
+  use_locked_teeth_embedding: true
+  # Force identity rotation and zero displacement in the final output of locked slots.
+  hard_lock_outputs: true
+  # zero starts the lock embedding neutral; small_normal starts with small random values.
+  locked_embedding_init: zero
+  local_jaw_block_type: conv1d
+  local_jaw_depth: 3
+  local_jaw_kernel_size: 3
+  local_jaw_dropout: 0.1
+  ff_mult: 4
+  dropout: 0.1
+  use_jaw_embedding: true
+  use_mlp_rot_head: true
+  use_mlp_trans_head: true
+  rot_head_hidden_dims:
+  - 192
+  - 256
+  - 64
+  trans_head_hidden_dims:
+  - 192
+  - 256
+  - 64
+  rot_head_use_raw_token_skip: true
+  trans_head_use_raw_token_skip: true
+  use_occlusal_direction: true
+  use_buccal_direction: true
+  use_direction_pos_mlp: true
+  direction_pos_mlp_hidden: 192
+  decoder_use_direction_token_concat: false
+  head_use_direction_skip: false
+  tanh_translation: false
+  translation_scale: 1
+  trans_head_output_init: small_normal
+  trans_head_output_init_std: 0.1
+  trans_head_zero_init: null
+loss:
+  use_pointwise: true
+  use_bite_tight: true
+  use_difficulty_weighting: true
+  difficulty_weighting_mode: shared
+  difficulty_use_shift: true
+  difficulty_use_angle: true
+  difficulty_apply_to_rot: true
+  difficulty_apply_to_trans: true
+  difficulty_shift_threshold_mm: 0.5
+  difficulty_shift_ramp_mm: 0.5
+  difficulty_shift_gain: 1.0
+  difficulty_angle_threshold_deg: 5.0
+  difficulty_angle_ramp_deg: 5.0
+  difficulty_angle_gain: 1.0
+  difficulty_weight_min: 1.0
+  difficulty_weight_max: 3.0
+  difficulty_normalize_mean_one: true
+  normalize_effective_term_weights_mean_one: false
+  use_social_six_weighting: true
+  social_six_mul: 5.0
+  social_six_apply_to_rot: true
+  social_six_apply_to_trans: true
+  social_six_tooth_ids_upper:
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  social_six_tooth_ids_lower:
+  - 22
+  - 23
+  - 24
+  - 25
+  - 26
+  - 27
+  social_six_fallback_to_slots_if_no_labels: true
+  # Relative contribution of rotation supervision to the optimization objective.
+  w_rot: 0.3
+  # Relative contribution of translation supervision to the optimization objective.
+  w_trans: 1.0
+  w_collision: 0.0
+  bite_eps_mm: 0.2
+  bite_c_min_mm: 0.02
+  bite_candidate_m: 1
+  bite_top_k_pairs: 2
+  bite_pair_nn_k: 8
+  bite_max_points_per_tooth: 128
+  use_bite_horizontal_vector: false
+  w_bite_horizontal_vector: 0.0
+  bite_horizontal_norm_mm: 1.0
+  bite_horizontal_candidate_m: 2
+  bite_horizontal_target_pair_max_mm: 15.0
+  use_asymmetric_shift_progress: true
+  w_asymmetric_shift_progress: 0.02
+  asymmetric_shift_under_weight: 2.0
+  asymmetric_shift_over_weight: 1.0
+  asymmetric_shift_norm_mm: 1.0
+  asymmetric_shift_min_target_mm: 0.5
+  locked_tooth_loss_multiplier: 1.0
+  # regular keeps the usual supervision; replace_identity applies identity targets for locked teeth.
+  locked_supervision_mode: replace_identity
+  use_locked_identity_loss: true
+  w_locked_identity: 0.1
+  locked_identity_trans_norm_mm: 1.0
+  locked_identity_rot_norm_deg: 5.0
+  locked_identity_trans_weight: 1.0
+  locked_identity_rot_weight: 0.3
+  use_hard_locked_geometry_for_bite_collision: true
+  use_asymmetric_rot_progress: true
+  w_asymmetric_rot_progress: 0.01
+  asymmetric_rot_under_weight: 2.0
+  asymmetric_rot_over_weight: 1.0
+  asymmetric_rot_norm_deg: 5.0
+  asymmetric_rot_min_target_deg: 3.0
+  asymm_progress_schedule: constant
+  asymm_progress_start_epoch: 1
+  asymm_progress_warmup_epochs: 0
+  asymm_progress_decay_start_epoch: 0
+  asymm_progress_decay_epochs: 0
+  asymm_progress_final_scale: 1.0
+  use_asymmetric_zone_multipliers: false
+  asymm_zone_anterior_multiplier: 1.3
+  asymm_zone_premolar_multiplier: 1.0
+  asymm_zone_molar_multiplier: 0.7
+  # geodesic measures angular distance; cosine_square uses squared quaternion similarity (invariant to quaternion sign).
+  rot_mode: geodesic
+  # l1 penalizes absolute translation residuals; l2 uses the L2 translation loss.
+  trans_mode: l2
+  collision_margin: 0.002
+  collision_max_points_per_tooth: 256
+  use_locked_neighbor_collision: true
+  w_locked_neighbor_collision: 0.02
+  locked_neighbor_collision_mode: target_aware
+  locked_neighbor_collision_margin_mm: 0.1
+  locked_neighbor_collision_eps_mm: 0.03
+  locked_neighbor_collision_c_min_mm: 0.02
+  locked_neighbor_collision_slot_radius: 1
+  locked_neighbor_collision_pair_nn_k: 8
+  locked_neighbor_collision_max_points_per_tooth: 64
+  locked_neighbor_collision_sampling_mode: deterministic_stride
+  use_intra_arch_neighbor_contact: true
+  w_intra_arch_neighbor_contact: 0.01
+  intra_arch_contact_mode: target_aware
+  intra_arch_contact_use_close_penalty: true
+  intra_arch_contact_use_open_penalty: true
+  intra_arch_contact_close_weight: 1.0
+  intra_arch_contact_open_weight: 0.25
+  intra_arch_contact_margin_mm: 0.1
+  intra_arch_contact_close_eps_mm: 0.03
+  intra_arch_contact_open_eps_mm: 0.1
+  intra_arch_contact_c_min_mm: 0.02
+  intra_arch_contact_slot_radius: 1
+  intra_arch_contact_pair_nn_k: 8
+  intra_arch_contact_max_points_per_tooth: 64
+  intra_arch_contact_sampling_mode: deterministic_stride
+  intra_arch_contact_include_movable_movable: true
+  intra_arch_contact_include_locked_movable: false
+  intra_arch_contact_include_locked_locked_in_metrics: true
+  use_occlusal_projection_overlap: false
+  w_occlusal_projection_overlap: 0.0
+  use_occlusal_distance_uniformity: false
+  w_occlusal_distance_uniformity: 0.0
+  occlusal_projection_tau_mm: 0.07
+  occlusal_candidate_m: 2
+  occlusal_pair_nn_k: 8
+  occlusal_max_points_per_tooth: 128
+  use_paper_l_uni: false
+  w_paper_l_uni: 0.0
+  paper_l_uni_start_epoch: 20
+  paper_l_uni_warmup_epochs: 20
+  paper_l_uni_w_pior: 2.0
+  paper_l_ant_center_weight: 1.0
+  paper_l_ant_peak_weight: 1.0
+  paper_l_ant_axis_weight: 1.0
+  paper_l_ant_center_norm_mm: 1.0
+  paper_l_ant_peak_norm_mm: 1.0
+  paper_l_pior_var_norm_mm2: 0.1
+  paper_l_pior_projection_tau_mm: 0.07
+  paper_l_pior_distance_mode: normal_axis
+  paper_l_pior_candidate_m: 2
+  paper_l_pior_max_points_per_tooth: 128
+  paper_l_ant_tooth_ids_upper:
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  paper_l_ant_tooth_ids_lower:
+  - 22
+  - 23
+  - 24
+  - 25
+  - 26
+  - 27
+runtime:
+  seed: 42
+dataset:
+  # raw reads case geometry; precomputed uses cached tensors from precomputed_root.
+  source: raw
+  use_real_data: true
+  data_root: ../inputs/dataset
+  precomputed_root: ../inputs/precomputed/pnnext_v15_v4
+  enforce_preprocess_hash: true
+  expected_preprocess_hash: null
+  xyz_location_mode: subdir
+  xyz_dir_name: clouds
+  revisions_dir_name: revisions
+  revision_location_mode: case_root
+  revision_filename: Revision_target.json
+  missing_revision_target_policy: identity
+  use_tooth_directions: true
+  tooth_directions_location_mode: case_root
+  tooth_directions_dir_name: revisions
+  tooth_directions_filename: bases.json
+  tooth_directions_required: true
+  direction_log_mode: summary
+  tooth_direction_tooth_key_aliases:
+  - tooth_id
+  - tooth
+  - id
+  - toothId
+  - name
+  - label
+  tooth_direction_occlusal_key_aliases:
+  - occlusal
+  - occlusal_dir
+  - occlusal_direction
+  - occlusalVector
+  - occlusal_vector
+  tooth_direction_buccal_key_aliases:
+  - buccal
+  - buccal_dir
+  - buccal_direction
+  - buccalVector
+  - buccal_vector
+  recursive_case_search: false
+  case_ids: null
+  max_cases: null
+  val_fraction: 0.1
+  split_seed: 42
+  batch_size: 20
+  num_workers: 8
+  pin_memory: true
+  shuffle_train: true
+  drop_last_train: false
+  use_case_hardness_sampler: false
+  case_hardness_shift_p90_mm: 2.5
+  case_hardness_angle_p90_deg: 20.0
+  case_hardness_alpha: 0.5
+  case_hardness_weight_min: 1.0
+  case_hardness_weight_max: 2.0
+  use_target_pose_augmentation: true
+  target_aug_probability: 0.2
+  target_aug_rot_deg: 20.0
+  target_aug_trans_sigma_mm: 1.5
+  target_aug_collision_filter: true
+  target_aug_collision_center_threshold_mm: 0.5
+  target_aug_arch_regularize: true
+  target_aug_max_retries: 8
+  target_aug_max_arch_shift_mm: 2.2
+  target_aug_constraint_mode: simple_center_filter
+  target_aug_gap_threshold_mm: 2.35
+  target_aug_max_arch_deviation_mm: 2.2
+  target_aug_arch_reference_mode: input
+  target_aug_arch_fit_mode: polyline
+  target_aug_repair_iters: 2
+  target_aug_collision_nn_threshold_mm: 0.1
+  target_aug_collision_max_points_per_tooth: 64
+  use_locked_teeth_augmentation: true
+  locked_aug_probability: 0.3
+  locked_aug_order: preselect_before_target_aug
+  locked_aug_max_teeth: 3
+  locked_aug_count_mode: categorical
+  locked_aug_count_probs:
+  - 0.5
+  - 0.5
+  - 0.5
+  locked_aug_bridge_probability: 0.2
+  locked_aug_bridge_count_probs:
+  - 0.0
+  - 0.6
+  - 0.4
+  locked_aug_sampling_mode: anatomical_weighted
+  locked_aug_jaw_sampling_mode: balanced
+  locked_aug_upper_probability: 0.5
+  locked_aug_anterior_sampling_weight: 0.25
+  locked_aug_premolar_sampling_weight: 1.25
+  locked_aug_molar_sampling_weight: 2.0
+  locked_aug_motion_filter: medium_motion
+  locked_aug_low_motion_shift_mm: 0.2
+  locked_aug_low_motion_rot_deg: 2.0
+  locked_aug_medium_motion_shift_mm: 0.5
+  locked_aug_medium_motion_rot_deg: 5.0
+  locked_aug_collision_filter: false
+  locked_aug_anterior_ids_upper:
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  - 12
+  locked_aug_anterior_ids_lower:
+  - 23
+  - 24
+  - 25
+  - 26
+  - 27
+  - 28
+  locked_aug_premolar_ids_upper:
+  - 5
+  - 6
+  - 13
+  - 14
+  locked_aug_premolar_ids_lower:
+  - 21
+  - 22
+  - 29
+  - 30
+  locked_aug_molar_ids_upper:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 15
+  - 16
+  locked_aug_molar_ids_lower:
+  - 17
+  - 18
+  - 19
+  - 20
+  - 31
+  - 32
+  # Enable anatomical left/right mirroring of training examples.
+  use_mirror_augmentation: true
+  mirror_probability: 0.25
+  mirror_algorithm_version: 1
+training:
+  epochs: 20
+  # adam, adamw or sgd. Momentum and Nesterov settings apply to SGD.
+  optimizer_name: adamw
+  learning_rate: 3.0e-05
+  weight_decay: 0.0001
+  optimizer_momentum: 0.9
+  optimizer_nesterov: false
+  grad_clip_norm: 1.0
+  # none keeps LR constant; plateau responds to validation loss; cosine uses scheduler_t_max; step uses scheduler_step_size and scheduler_gamma.
+  scheduler_name: cosine
+  scheduler_patience: 5
+  scheduler_factor: 0.5
+  scheduler_min_lr: 1.0e-06
+  scheduler_t_max: 20
+  scheduler_step_size: 10
+  scheduler_gamma: 0.5
+  device: cuda
+  use_amp: false
+  log_every_n_steps: 20
+  validate_every_n_epochs: 1
+  checkpoint_dir: ../runs/pnnext_v15_v2_aws/checkpoints
+  save_best: true
+  save_last: true
+  log_dir: ../runs/pnnext_v15_v2_aws/train_logs
+  run_name: pnnext_v15_v2_aws
+  # Restore training progress from a compatible training checkpoint.
+  resume_from_checkpoint: null
+  resume_source_run_dir: null
+  # Initialize model weights for a new training run with fresh optimizer state.
+  warm_start_from_checkpoint: ../inputs/weights/pnnext_v15_v2_aws/warm_start.pt
+  early_stopping_enabled: true
+  early_stopping_patience: 10
+  pointwise_warmup_start: 1
+  pointwise_warmup_epochs: 0
+  pointwise_target_weight: 100
+  bite_tight_warmup_start: 1
+  bite_tight_warmup_epochs: 0
+  bite_tight_target_weight: 0.01
+  locked_neighbor_collision_warmup_start: 1
+  locked_neighbor_collision_warmup_epochs: 0
+  intra_arch_contact_warmup_start: 1
+  intra_arch_contact_warmup_epochs: 0
+  save_best_task: true
+  # Weights used to rank best_task checkpoints independently of total validation loss.
+  task_score_weights:
+    rot_mean: 0.3
+    center_mean: 0.3
+    rot_p90: 0.2
+    center_p90: 0.2
+  task_score_normalizers:
+    rot_mean_deg: 5.0
+    center_mean_mm: 1.0
+    rot_p90_deg: 10.0
+    center_p90_mm: 2.0
+  save_best_task_2: true
+  task_score_2_weights:
+    rot_mean: 0.24
+    center_mean: 0.24
+    rot_p90: 0.18
+    center_p90: 0.18
+    cross_jaw_min_dist_p10: 0.1
+    collision_rate: 0.06
+  task_score_2_normalizers:
+    rot_mean_deg: 5.0
+    center_mean_mm: 1.0
+    rot_p90_deg: 10.0
+    center_p90_mm: 2.0
+    cross_jaw_min_dist_p10_mm: 0.2
+    collision_rate: 0.3
+  task_score_2_cross_jaw_target_min_dist_p10_mm: 0.2
+  task_score_2_cross_jaw_collision_threshold_mm: 0.1
+  task_score_2_cross_jaw_max_points_per_tooth: 64
+  save_best_task_3: false
+  task_score_3_weights:
+    rot_mean: 0.22
+    center_mean: 0.22
+    rot_p90: 0.16
+    center_p90: 0.16
+    cross_jaw_min_dist_p10: 0.08
+    collision_rate: 0.04
+    occlusal_overlap_diff: 0.04
+    occlusal_uniformity_diff: 0.04
+    paper_l_uni_metric: 0.04
+  task_score_3_normalizers:
+    rot_mean_deg: 5.0
+    center_mean_mm: 1.0
+    rot_p90_deg: 10.0
+    center_p90_mm: 2.0
+    cross_jaw_min_dist_p10_mm: 0.2
+    collision_rate: 0.3
+    occlusal_overlap_diff: 0.25
+    occlusal_uniformity_diff_mm: 0.5
+    paper_l_uni_metric: 1.0
+  task_score_identity_shift_mm_threshold: 0.5
+  task_score_identity_rot_deg_threshold: 3.0
+  # true loads explicit train/val IDs from case_split_path. Keep the same membership when comparing runs.
+  use_case_split: true
+  # External JSON with train and validation membership for the selected dataset.
+  case_split_path: ../inputs/splits/v15.2/training_case_split.json
+  case_split_strict: true
+  use_aug_jitter: true
+  aug_jitter_sigma: 0.0015
+  aug_jitter_clip: 0.01
+  aug_jitter_p_apply: 0.7
+  use_center_jitter: true
+  center_jitter_sigma_mm: 0.15
+  center_jitter_clip_mm: 0.55
+  center_jitter_p_apply: 0.4
+  center_jitter_exclude_locked: false

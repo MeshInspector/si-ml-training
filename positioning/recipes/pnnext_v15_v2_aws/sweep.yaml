@@ -1,0 +1,35 @@
+sweep_name: pnnext_v15_v2_aws
+runs_root: runs/workflow_v4
+continue_on_error: false
+post_train_defaults:
+  run_evaluation: true
+  checkpoint_kind: best_task
+  compare_checkpoint_kinds: []
+  eval_splits:
+  - val
+  locked_eval_manifests: {}
+  inference_from_snapshot_dataset: false
+  case_extrema_top_k: 5
+  export_revision_json: false
+  export_target_revision_json: false
+  output_space: world
+  single_batch: false
+  identity_shift_mm_threshold: 0.5
+  identity_rot_deg_threshold: 3.0
+  cross_jaw_max_points_per_tooth: 256
+  cross_jaw_pair_top_k: 3
+  cross_jaw_collision_threshold_mm: 0.1
+experiments:
+- id: mirror025
+  module_dir: pnnext_v15_v4
+  base_train_config: recipes/pnnext_v15_v2_aws/train.yaml
+  train_overrides: {}
+  evaluation_overrides:
+    dataset:
+      source: raw
+      use_real_data: true
+      batch_size: 20
+      num_workers: 8
+      # Enable anatomical left/right mirroring of training examples.
+      use_mirror_augmentation: false
+      mirror_probability: 0

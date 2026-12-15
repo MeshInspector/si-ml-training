@@ -1,0 +1,15 @@
+Cryptography notice
+
+SmileInspector includes cryptographic functions. The country in which you
+reside may restrict the import, possession, use or re-export of encryption
+software. Check the laws of your country before you use it.
+
+AMV Consulting LLC confirms that the software uses only standard
+cryptography, with no proprietary or unpublished algorithms or protocols,
+and keeps a short written record of that review.
+
+Publicly available encryption source code (ECCN 5D002) is not subject to
+the U.S. Export Administration Regulations (EAR, section 742.15(b)).
+
+Cryptography in this repository:
+- SHA-256 hashes for data checksums and deterministic random seeds.

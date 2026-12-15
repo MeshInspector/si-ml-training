@@ -1,0 +1,5 @@
+numpy==2.2.6
+PyYAML==6.0.3
+opencv-python==5.0.0.93
+scipy==1.15.3
+tensorboard==2.21.0

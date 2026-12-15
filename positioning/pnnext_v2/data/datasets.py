@@ -1,0 +1,2233 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
+
+import numpy as np
+import torch
+from pytorch3d.transforms import matrix_to_quaternion
+from torch.utils.data import DataLoader, Dataset
+
+from ..engine.config import ModuleConfig
+from .preprocessing import PreprocessConfig, preprocess_case, sanitize_tooth_directions
+
+
+@dataclass(frozen=True)
+class CaseRecord:
+    """
+    Resolved supervised sample descriptor.
+
+    One record corresponds to one input-output pair:
+    - input teeth point clouds from `xyz_obs/*.xyz`
+    - target rigid transforms from one selected `revision*.json`
+
+    Attributes:
+        case_id: Stable case identifier relative to dataset root.
+            Examples: `EXAMPLE`, `EXAMPLE/v2`.
+        xyz_dir: Folder with per-tooth `.xyz` files for this case.
+        revision_path: Selected revision JSON path used as supervision target.
+    """
+
+    case_id: str
+    xyz_dir: Path
+    revision_path: Path
+    directions_path: Optional[Path] = None
+
+
+@dataclass(frozen=True)
+class InputCaseRecord:
+    """
+    Input-only case descriptor for inference without revision targets.
+
+    One record corresponds to one case folder that contains `xyz_obs`.
+
+    Attributes:
+        case_id: Stable case identifier relative to dataset root.
+        xyz_dir: Folder with per-tooth `.xyz` files used as model input.
+    """
+
+    case_id: str
+    xyz_dir: Path
+    directions_path: Optional[Path] = None
+
+
+@dataclass(frozen=True)
+class PrecomputedRecord:
+    """
+    Descriptor of one precomputed sample file.
+
+    Attributes:
+        case_id: Stable case identifier relative to precomputed root.
+        revision_name: Revision label tied to this sample (for example `revision1.json`).
+        sample_path: Full path to serialized sample `.pt`.
+    """
+
+    case_id: str
+    revision_name: str
+    sample_path: Path
+
+
+def _extract_int_token(value: str) -> Optional[int]:
+    """
+    Extract the first integer token from an arbitrary identifier string.
+
+    Examples:
+    - `"02"` -> `2`
+    - `"tooth02"` -> `2`
+    - `"revision3"` -> `3`
+
+    Args:
+        value: Source string that may contain one or more digit groups.
+
+    Returns:
+        First parsed integer if any digit group is found, otherwise `None`.
+
+    Notes:
+        This function is intentionally permissive and is used for:
+        - mapping filenames like `02.xyz` to tooth id `2`
+        - mapping JSON keys like `tooth_11` to tooth id `11`
+        - mapping revision names like `revision3` to `3` when needed
+    """
+    m = re.search(r"(\d+)", value)
+    if m is None:
+        return None
+    return int(m.group(1))
+
+
+def _normalize_case_id(case_id: str) -> str:
+    """
+    Normalize case id string for robust cross-platform matching.
+
+    Rules:
+    - convert backslashes to forward slashes
+    - trim whitespace
+    - trim leading/trailing slashes
+    """
+    return str(case_id).replace("\\", "/").strip().strip("/")
+
+
+def _build_case_filter(case_ids: Optional[Sequence[str]]) -> Optional[set[str]]:
+    """
+    Build normalized case filter set from optional user-provided case ids.
+
+    Empty entries are removed.
+    """
+    if not case_ids:
+        return None
+    out = {_normalize_case_id(str(v)) for v in case_ids}
+    out.discard("")
+    return out or None
+
+
+def _case_id_matches_filter(case_id: str, case_filter: Optional[set[str]]) -> bool:
+    """
+    Check whether discovered case id satisfies filter semantics.
+
+    Supported matching modes:
+    - exact id: `EXAMPLE/v2`
+    - base-id alias: filter `EXAMPLE` matches `EXAMPLE`, `EXAMPLE/v1`, `EXAMPLE/v2`
+    - wildcard prefix: `EXAMPLE/*` matches `EXAMPLE/...`
+    """
+    if case_filter is None:
+        return True
+
+    normalized_case_id = _normalize_case_id(case_id)
+    if normalized_case_id in case_filter:
+        return True
+
+    # Base-id alias: selecting case root includes nested variants.
+    root_id = normalized_case_id.split("/", 1)[0]
+    if root_id in case_filter:
+        return True
+
+    # Explicit wildcard support: `case/*`.
+    for token in case_filter:
+        if token.endswith("/*"):
+            prefix = token[:-2]
+            if normalized_case_id == prefix or normalized_case_id.startswith(
+                prefix + "/"
+            ):
+                return True
+    return False
+
+
+def _load_xyz_cloud(path: Path) -> torch.Tensor:
+    """
+    Load one tooth point cloud from `.xyz` file into tensor `(N, 3)`.
+
+    Expected file format:
+    - whitespace-separated rows of `x y z` values
+    - no header is required
+    - one row = one point in world coordinates
+
+    Args:
+        path: Path to one `.xyz` file.
+
+    Returns:
+        `float32` tensor with shape `(N, 3)`.
+        - empty file -> `(0, 3)`
+        - single-point file -> reshaped to `(1, 3)`
+
+    Raises:
+        ValueError: If loaded array does not have trailing dimension `3`.
+
+    Notes:
+        The function keeps raw coordinates as-is (no normalization here).
+        Normalization/sampling/centering is applied later in `preprocess_case(...)`.
+    """
+    arr = np.loadtxt(path, dtype=np.float32)
+    if arr.size == 0:
+        return torch.zeros((0, 3), dtype=torch.float32)
+    if arr.ndim == 1:
+        # Single point file -> shape (3,) -> (1, 3)
+        arr = arr.reshape(1, 3)
+    if arr.shape[-1] != 3:
+        raise ValueError(
+            f"Invalid XYZ shape in {path}: expected (*,3), got {arr.shape}"
+        )
+    return torch.from_numpy(arr.copy())
+
+
+def _load_xyz_teeth(xyz_dir: Path) -> Dict[int, torch.Tensor]:
+    """
+    Load all tooth clouds from one case input folder.
+
+    Tooth id resolution:
+    - id is extracted from filename stem via `_extract_int_token(...)`
+    - for `02.xyz` -> tooth id `2`
+    - files without numeric token in stem are skipped
+
+    Args:
+        xyz_dir: Folder containing per-tooth `.xyz` files.
+
+    Returns:
+        Mapping `{tooth_id: points_tensor}` where each tensor has shape `(N, 3)`.
+
+    Notes:
+        If multiple files map to the same tooth id, later file in sorted order
+        overwrites earlier entry. This behavior is deterministic because
+        files are processed in `sorted(...)` order.
+    """
+    out: Dict[int, torch.Tensor] = {}
+    for xyz_path in sorted(xyz_dir.glob("*.xyz")):
+        tooth_id = _extract_int_token(xyz_path.stem)
+        if tooth_id is None:
+            continue
+        out[tooth_id] = _load_xyz_cloud(xyz_path)
+    return out
+
+
+def _load_revision_xf(
+    revision_path: Path,
+) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Load tooth rigid transforms from one `revision*.json`.
+
+    Expected JSON layout (top-level object):
+    - keys: tooth identifiers (for example `"1"`, `"tooth_01"`, etc.)
+    - values: transform payload per tooth.
+
+    Supported payload formats per tooth:
+    1. Nested `XF` object (preferred):
+       {
+         "XF": {
+           "A": {
+             "rowX": {"x": ..., "y": ..., "z": ...},
+             "rowY": {"x": ..., "y": ..., "z": ...},
+             "rowZ": {"x": ..., "y": ..., "z": ...}
+           },
+           "b": {"x": ..., "y": ..., "z": ...}
+         }
+       }
+    2. Flat transform object without `XF` wrapper:
+       {
+         "A": {...},
+         "b": {...}
+       }
+
+    Parsing notes:
+    - Tooth id is extracted from the key using `_extract_int_token`.
+      Entries without an integer token are skipped.
+    - Malformed tooth payloads are skipped (function is intentionally tolerant).
+
+    Returns:
+        Mapping `{tooth_id: (R, t)}` where:
+        - `R`: rotation matrix tensor with shape `(3, 3)` and dtype `float32`
+        - `t`: translation vector tensor with shape `(3,)` and dtype `float32`
+    """
+    data = json.loads(revision_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Revision file must contain object/dict: {revision_path}")
+
+    out: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    for key, payload in data.items():
+        tooth_id = _extract_int_token(str(key))
+        if tooth_id is None:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        xf = payload.get("XF", payload)
+        if not isinstance(xf, dict):
+            continue
+        a = xf.get("A", {})
+        b = xf.get("b", {})
+        try:
+            r = torch.tensor(
+                [
+                    [
+                        float(a["rowX"]["x"]),
+                        float(a["rowX"]["y"]),
+                        float(a["rowX"]["z"]),
+                    ],
+                    [
+                        float(a["rowY"]["x"]),
+                        float(a["rowY"]["y"]),
+                        float(a["rowY"]["z"]),
+                    ],
+                    [
+                        float(a["rowZ"]["x"]),
+                        float(a["rowZ"]["y"]),
+                        float(a["rowZ"]["z"]),
+                    ],
+                ],
+                dtype=torch.float32,
+            )
+            t = torch.tensor(
+                [float(b["x"]), float(b["y"]), float(b["z"])], dtype=torch.float32
+            )
+        except Exception:
+            # Skip malformed tooth entry, keep dataset usable.
+            continue
+        out[tooth_id] = (r, t)
+    return out
+
+
+def _find_alias_value(
+    payload: Mapping[str, object], aliases: Sequence[str]
+) -> object | None:
+    """
+    Resolve first existing key from alias list in a mapping.
+    """
+    for key in aliases:
+        if key in payload:
+            return payload[key]
+    return None
+
+
+def _parse_xyz_vector(value: object) -> Optional[torch.Tensor]:
+    """
+    Parse one direction vector from list/tuple or mapping with x/y/z keys.
+    """
+    if isinstance(value, Mapping):
+        try:
+            return torch.tensor(
+                [float(value["x"]), float(value["y"]), float(value["z"])],
+                dtype=torch.float32,
+            )
+        except Exception:
+            return None
+    if (
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes))
+        and len(value) >= 3
+    ):
+        try:
+            return torch.tensor(
+                [float(value[0]), float(value[1]), float(value[2])], dtype=torch.float32
+            )
+        except Exception:
+            return None
+    return None
+
+
+def _iter_direction_entries(
+    payload: object,
+) -> Iterable[tuple[Optional[str], Mapping[str, object]]]:
+    """
+    Iterate direction-entry candidates from heterogeneous JSON layouts.
+    """
+    if isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, Mapping):
+                yield None, item
+        return
+    if isinstance(payload, Mapping):
+        for list_key in ("teeth", "items", "directions", "data", "entries"):
+            nested = payload.get(list_key, None)
+            if isinstance(nested, list):
+                for item in nested:
+                    if isinstance(item, Mapping):
+                        yield None, item
+                return
+        for key, value in payload.items():
+            if isinstance(value, Mapping):
+                yield str(key), value
+        return
+
+
+def _load_tooth_directions(
+    directions_path: Path,
+    tooth_ids_order: Sequence[int],
+    tooth_key_aliases: Sequence[str],
+    occlusal_key_aliases: Sequence[str],
+    buccal_key_aliases: Sequence[str],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Load per-tooth occlusal/buccal vectors from JSON with alias-based parsing.
+
+    Returns:
+        Tuple `(occlusal_dirs, buccal_dirs)` each `(T, 3)`.
+        Missing teeth keep zero vectors.
+    """
+    raw = json.loads(directions_path.read_text(encoding="utf-8"))
+    tooth_to_slot = {int(tid): slot for slot, tid in enumerate(tooth_ids_order)}
+    occlusal_dirs = torch.zeros((len(tooth_ids_order), 3), dtype=torch.float32)
+    buccal_dirs = torch.zeros((len(tooth_ids_order), 3), dtype=torch.float32)
+
+    for key_hint, entry in _iter_direction_entries(raw):
+        tooth_id_obj = _find_alias_value(entry, tooth_key_aliases)
+        tooth_id = (
+            _extract_int_token(str(tooth_id_obj)) if tooth_id_obj is not None else None
+        )
+        if tooth_id is None and key_hint is not None:
+            tooth_id = _extract_int_token(key_hint)
+        if tooth_id is None:
+            continue
+        slot = tooth_to_slot.get(int(tooth_id), None)
+        if slot is None:
+            continue
+
+        occ = _parse_xyz_vector(_find_alias_value(entry, occlusal_key_aliases))
+        buc = _parse_xyz_vector(_find_alias_value(entry, buccal_key_aliases))
+        if occ is not None:
+            occlusal_dirs[slot] = occ
+        if buc is not None:
+            buccal_dirs[slot] = buc
+
+    return occlusal_dirs, buccal_dirs
+
+
+def _direction_quality_metrics(
+    occlusal_dirs: torch.Tensor,
+    buccal_dirs: torch.Tensor,
+    tooth_mask: torch.Tensor,
+    *,
+    eps_norm: float,
+    eps_orth: float,
+) -> Dict[str, int]:
+    """
+    Compute compact quality counters for one case direction tensors.
+    """
+    mask = tooth_mask.bool()
+    valid_slots = int(mask.sum().item())
+    if valid_slots == 0:
+        return {"valid_slots": 0, "both_nonzero": 0, "any_zero": 0, "bad_orth": 0}
+
+    occ = occlusal_dirs[mask]
+    buc = buccal_dirs[mask]
+    occ_n = torch.linalg.norm(occ, dim=-1)
+    buc_n = torch.linalg.norm(buc, dim=-1)
+    both_nonzero_mask = (occ_n > float(eps_norm)) & (buc_n > float(eps_norm))
+    both_nonzero = int(both_nonzero_mask.sum().item())
+    any_zero = int((~both_nonzero_mask).sum().item())
+    bad_orth = 0
+    if both_nonzero > 0:
+        occ_u = occ[both_nonzero_mask] / occ_n[both_nonzero_mask].unsqueeze(-1)
+        buc_u = buc[both_nonzero_mask] / buc_n[both_nonzero_mask].unsqueeze(-1)
+        dots = torch.abs(torch.sum(occ_u * buc_u, dim=-1))
+        bad_orth = int((dots > float(eps_orth)).sum().item())
+    return {
+        "valid_slots": valid_slots,
+        "both_nonzero": both_nonzero,
+        "any_zero": any_zero,
+        "bad_orth": bad_orth,
+    }
+
+
+def _resolve_case_direction_tensors(
+    *,
+    case_id: str,
+    directions_path: Optional[Path],
+    tooth_ids_order: Sequence[int],
+    tooth_mask: torch.Tensor,
+    normalization_scale_xyz: torch.Tensor,
+    preprocess_cfg: PreprocessConfig,
+    use_tooth_directions: bool,
+    tooth_directions_required: bool,
+    tooth_key_aliases: Sequence[str],
+    occlusal_key_aliases: Sequence[str],
+    buccal_key_aliases: Sequence[str],
+    logged_case_ids: Optional[set[str]] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Build sanitized per-tooth occlusal/buccal tensors for one case.
+    """
+
+    def _log_once(message: str) -> None:
+        if logged_case_ids is not None:
+            if case_id in logged_case_ids:
+                return
+            logged_case_ids.add(case_id)
+        print(message)
+
+    num_teeth = len(tooth_ids_order)
+    zeros_occ = torch.zeros((num_teeth, 3), dtype=torch.float32)
+    zeros_buc = torch.zeros((num_teeth, 3), dtype=torch.float32)
+    if not bool(use_tooth_directions):
+        return zeros_occ, zeros_buc
+
+    if directions_path is None or (not directions_path.exists()):
+        if bool(tooth_directions_required):
+            raise FileNotFoundError(
+                f"Direction JSON is required but missing: case_id={case_id}, path={directions_path}"
+            )
+        _log_once(
+            "[data][directions] "
+            f"case={case_id} status=missing_file required=false -> fallback=zero_vectors"
+        )
+        return zeros_occ, zeros_buc
+
+    try:
+        occ, buc = _load_tooth_directions(
+            directions_path=directions_path,
+            tooth_ids_order=tooth_ids_order,
+            tooth_key_aliases=tooth_key_aliases,
+            occlusal_key_aliases=occlusal_key_aliases,
+            buccal_key_aliases=buccal_key_aliases,
+        )
+    except Exception:
+        if bool(tooth_directions_required):
+            raise
+        _log_once(
+            "[data][directions] "
+            f"case={case_id} status=parse_error required=false path={directions_path} -> fallback=zero_vectors"
+        )
+        return zeros_occ, zeros_buc
+
+    raw_metrics = _direction_quality_metrics(
+        occlusal_dirs=occ,
+        buccal_dirs=buc,
+        tooth_mask=tooth_mask,
+        eps_norm=float(preprocess_cfg.direction_eps_norm),
+        eps_orth=float(preprocess_cfg.direction_eps_orth),
+    )
+    occ_before = occ.clone()
+    buc_before = buc.clone()
+
+    try:
+        occ, buc = sanitize_tooth_directions(
+            occlusal_dirs=occ,
+            buccal_dirs=buc,
+            tooth_mask=tooth_mask,
+            normalization_method=preprocess_cfg.normalization_method,
+            anisotropic_policy=preprocess_cfg.direction_anisotropic_policy,
+            normalization_scale_xyz=normalization_scale_xyz,
+            orthonorm_mode=preprocess_cfg.direction_orthonorm_mode,
+            unit_norm=preprocess_cfg.direction_unit_norm,
+            eps_norm=preprocess_cfg.direction_eps_norm,
+            eps_orth=preprocess_cfg.direction_eps_orth,
+            on_fail=preprocess_cfg.direction_on_fail,
+        )
+    except Exception:
+        if bool(tooth_directions_required):
+            raise
+        _log_once(
+            "[data][directions] "
+            f"case={case_id} status=sanitize_error required=false mode={preprocess_cfg.direction_orthonorm_mode} "
+            f"on_fail={preprocess_cfg.direction_on_fail} -> fallback=zero_vectors"
+        )
+        return zeros_occ, zeros_buc
+
+    post_metrics = _direction_quality_metrics(
+        occlusal_dirs=occ,
+        buccal_dirs=buc,
+        tooth_mask=tooth_mask,
+        eps_norm=float(preprocess_cfg.direction_eps_norm),
+        eps_orth=float(preprocess_cfg.direction_eps_orth),
+    )
+    valid_mask = tooth_mask.bool()
+    changed_slots = 0
+    newly_zeroed_pairs = 0
+    if bool(valid_mask.any().item()):
+        diff_occ = torch.abs(occ[valid_mask] - occ_before[valid_mask]).sum(dim=-1)
+        diff_buc = torch.abs(buc[valid_mask] - buc_before[valid_mask]).sum(dim=-1)
+        changed_slots = int(((diff_occ + diff_buc) > 1.0e-7).sum().item())
+
+        raw_occ_n = torch.linalg.norm(occ_before[valid_mask], dim=-1)
+        raw_buc_n = torch.linalg.norm(buc_before[valid_mask], dim=-1)
+        out_occ_n = torch.linalg.norm(occ[valid_mask], dim=-1)
+        out_buc_n = torch.linalg.norm(buc[valid_mask], dim=-1)
+        raw_pair_nonzero = (raw_occ_n > float(preprocess_cfg.direction_eps_norm)) & (
+            raw_buc_n > float(preprocess_cfg.direction_eps_norm)
+        )
+        out_pair_nonzero = (out_occ_n > float(preprocess_cfg.direction_eps_norm)) & (
+            out_buc_n > float(preprocess_cfg.direction_eps_norm)
+        )
+        newly_zeroed_pairs = int((raw_pair_nonzero & (~out_pair_nonzero)).sum().item())
+
+    if changed_slots > 0 or newly_zeroed_pairs > 0:
+        _log_once(
+            "[data][directions] "
+            f"case={case_id} status=sanitized changed_slots={changed_slots} "
+            f"newly_zeroed_pairs={newly_zeroed_pairs} "
+            f"raw_bad_orth={raw_metrics['bad_orth']}->post_bad_orth={post_metrics['bad_orth']} "
+            f"raw_any_zero={raw_metrics['any_zero']}->post_any_zero={post_metrics['any_zero']} "
+            f"mode={preprocess_cfg.direction_orthonorm_mode} on_fail={preprocess_cfg.direction_on_fail}"
+        )
+    return occ.to(dtype=torch.float32), buc.to(dtype=torch.float32)
+
+
+def _normalize_location_mode(location_mode: str) -> str:
+    """
+    Normalize location mode token and validate allowed values.
+    """
+    mode = str(location_mode).strip().lower()
+    allowed = {"subdir", "case_root", "auto"}
+    if mode not in allowed:
+        raise ValueError(
+            f"Unsupported location mode: {location_mode!r}. Expected one of {sorted(allowed)}."
+        )
+    return mode
+
+
+def resolve_xyz_path(
+    case_dir: Path,
+    location_mode: str,
+    xyz_dir_name: str,
+) -> Optional[Path]:
+    """
+    Resolve per-case xyz directory according to location mode.
+    """
+    mode = _normalize_location_mode(location_mode)
+    candidates: List[Path] = []
+    if mode in {"subdir", "auto"}:
+        candidates.append(case_dir / xyz_dir_name)
+    if mode in {"case_root", "auto"}:
+        candidates.append(case_dir)
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        if any(cand.glob("*.xyz")):
+            return cand
+    return None
+
+
+def resolve_revision_path(
+    case_dir: Path,
+    location_mode: str,
+    revisions_dir_name: str,
+    revision_filename: str,
+) -> Optional[Path]:
+    """
+    Resolve per-case revision JSON path according to location mode.
+    """
+    mode = _normalize_location_mode(location_mode)
+    candidates: List[Path] = []
+    if mode in {"subdir", "auto"}:
+        candidates.append(case_dir / revisions_dir_name / revision_filename)
+    if mode in {"case_root", "auto"}:
+        candidates.append(case_dir / revision_filename)
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
+def resolve_directions_path(
+    case_dir: Path,
+    location_mode: str,
+    tooth_directions_dir_name: str,
+    tooth_directions_filename: str,
+) -> Optional[Path]:
+    """
+    Resolve per-case direction JSON path according to location mode.
+    """
+    mode = _normalize_location_mode(location_mode)
+    candidates: List[Path] = []
+    if mode in {"subdir", "auto"}:
+        candidates.append(
+            case_dir / tooth_directions_dir_name / tooth_directions_filename
+        )
+    if mode in {"case_root", "auto"}:
+        candidates.append(case_dir / tooth_directions_filename)
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
+def _discover_candidate_case_dirs(
+    data_root: Path,
+    xyz_dir_name: str,
+    xyz_location_mode: str,
+    recursive_case_search: bool,
+) -> List[Path]:
+    """
+    Discover candidate case directories before revision/direction checks.
+    """
+    mode = _normalize_location_mode(xyz_location_mode)
+    case_dirs: set[Path] = set()
+
+    if mode in {"subdir", "auto"}:
+        if recursive_case_search:
+            xyz_dirs = [p for p in data_root.rglob(xyz_dir_name) if p.is_dir()]
+        else:
+            xyz_dirs = [p for p in data_root.glob(f"*/{xyz_dir_name}") if p.is_dir()]
+        case_dirs.update(p.parent for p in xyz_dirs)
+
+    if mode in {"case_root", "auto"}:
+        if recursive_case_search:
+            for xyz_file in data_root.rglob("*.xyz"):
+                parent = xyz_file.parent
+                # In auto mode, avoid treating classic `<case>/xyz_obs` as separate case.
+                if mode == "auto" and parent.name == xyz_dir_name:
+                    continue
+                case_dirs.add(parent)
+        else:
+            for maybe_case in data_root.iterdir():
+                if maybe_case.is_dir() and any(maybe_case.glob("*.xyz")):
+                    case_dirs.add(maybe_case)
+
+    return sorted(case_dirs)
+
+
+def discover_case_records(
+    data_root: Path,
+    xyz_dir_name: str,
+    xyz_location_mode: str,
+    revisions_dir_name: str,
+    revision_location_mode: str,
+    revision_filename: str,
+    use_tooth_directions: bool = False,
+    tooth_directions_dir_name: str = "revisions",
+    tooth_directions_location_mode: str = "subdir",
+    tooth_directions_filename: str = "tooth_directions.json",
+    tooth_directions_required: bool = False,
+    recursive_case_search: bool = True,
+    case_ids: Optional[Sequence[str]] = None,
+    max_cases: Optional[int] = None,
+) -> List[CaseRecord]:
+    """
+    Discover supervised case records (input `xyz` + target revision JSON).
+
+    This function scans `data_root` and finds case folders where BOTH are present:
+    - input cloud folder named `xyz_dir_name` (for example `xyz_obs`)
+    - target revision file `revisions_dir_name/revision_filename`
+      (for example `revisions/revision1.json`)
+    - these folder/file names are taken from YAML `dataset.*` config fields.
+
+    Where parameter names come from:
+    - In training flow, these values are provided by
+      `module_cfg.dataset.{xyz_dir_name,xyz_location_mode,revisions_dir_name,revision_location_mode,revision_filename}`
+      inside `build_training_dataloaders(...)`.
+    - So changing YAML `dataset.*` fields changes discovery behavior here.
+
+    Supported directory layouts:
+    - `subdir` mode:
+      `<case>/<xyz_dir_name>` and `<case>/<revisions_dir_name>/<revision_filename>`
+    - `case_root` mode:
+      `<case>/*.xyz` and `<case>/<revision_filename>`
+    - `auto` mode:
+      tries `subdir` first, then `case_root`.
+
+    Args:
+        data_root: Root directory containing parsed cases.
+        xyz_dir_name: Name of per-case input folder with `.xyz` files
+            when `xyz_location_mode` includes `subdir`.
+        xyz_location_mode: `subdir|case_root|auto` for input cloud lookup.
+        revisions_dir_name: Name of per-case folder with revision JSON files
+            when `revision_location_mode` includes `subdir`.
+        revision_location_mode: `subdir|case_root|auto` for revision lookup.
+        revision_filename: Specific revision file to use as target
+            (for example `revision1.json`).
+        tooth_directions_dir_name: Name of per-case folder with direction JSON
+            when `tooth_directions_location_mode` includes `subdir`.
+        tooth_directions_location_mode: `subdir|case_root|auto` for direction lookup.
+        recursive_case_search: If `True`, use recursive search (`rglob`) and
+            support nested variant layouts; if `False`, scan one level only.
+        case_ids: Optional whitelist of case ids (relative paths from `data_root`).
+            For nested layouts use ids like `EXAMPLE/v2`.
+        max_cases: Optional cap after sorting by `case_id`.
+
+    Returns:
+        Sorted list of `CaseRecord`:
+        - `case_id`: relative path from `data_root`
+        - `xyz_dir`: resolved input folder path
+        - `revision_path`: resolved target revision JSON path
+
+    Raises:
+        FileNotFoundError: If `data_root` does not exist.
+    """
+    if not data_root.exists():
+        raise FileNotFoundError(f"Data root does not exist: {data_root}")
+
+    case_filter = _build_case_filter(case_ids)
+
+    if recursive_case_search:
+        case_dirs = _discover_candidate_case_dirs(
+            data_root=data_root,
+            xyz_dir_name=xyz_dir_name,
+            xyz_location_mode=xyz_location_mode,
+            recursive_case_search=True,
+        )
+    else:
+        case_dirs = _discover_candidate_case_dirs(
+            data_root=data_root,
+            xyz_dir_name=xyz_dir_name,
+            xyz_location_mode=xyz_location_mode,
+            recursive_case_search=False,
+        )
+
+    records: List[CaseRecord] = []
+    missing_directions: List[str] = []
+    for case_dir in case_dirs:
+        xyz_dir = resolve_xyz_path(
+            case_dir=case_dir,
+            location_mode=xyz_location_mode,
+            xyz_dir_name=xyz_dir_name,
+        )
+        if xyz_dir is None:
+            continue
+        rev_path = resolve_revision_path(
+            case_dir=case_dir,
+            location_mode=revision_location_mode,
+            revisions_dir_name=revisions_dir_name,
+            revision_filename=revision_filename,
+        )
+        if rev_path is None:
+            continue
+        # Use relative path as stable case id (supports nested variants like `1ABC/v2`).
+        rel_case_id = case_dir.relative_to(data_root).as_posix()
+        if not _case_id_matches_filter(rel_case_id, case_filter):
+            continue
+        direction_path: Optional[Path] = None
+        if bool(use_tooth_directions):
+            direction_path = resolve_directions_path(
+                case_dir=case_dir,
+                location_mode=tooth_directions_location_mode,
+                tooth_directions_dir_name=tooth_directions_dir_name,
+                tooth_directions_filename=tooth_directions_filename,
+            )
+            if direction_path is None and bool(tooth_directions_required):
+                missing_directions.append(rel_case_id)
+                continue
+        records.append(
+            CaseRecord(
+                case_id=rel_case_id,
+                xyz_dir=xyz_dir,
+                revision_path=rev_path,
+                directions_path=direction_path,
+            )
+        )
+
+    if missing_directions and bool(tooth_directions_required):
+        preview = ", ".join(missing_directions[:5])
+        tail = (
+            ""
+            if len(missing_directions) <= 5
+            else f" ... (+{len(missing_directions)-5} more)"
+        )
+        raise FileNotFoundError(
+            "Direction JSON is required but missing for discovered cases. "
+            f"filename={tooth_directions_filename}, examples=[{preview}]{tail}"
+        )
+
+    records = sorted(records, key=lambda r: r.case_id)
+    if max_cases is not None and max_cases > 0:
+        records = records[:max_cases]
+    return records
+
+
+def discover_input_case_records(
+    data_root: Path,
+    xyz_dir_name: str,
+    xyz_location_mode: str,
+    revisions_dir_name: str = "revisions",
+    use_tooth_directions: bool = False,
+    tooth_directions_dir_name: str = "revisions",
+    tooth_directions_location_mode: str = "subdir",
+    tooth_directions_filename: str = "tooth_directions.json",
+    tooth_directions_required: bool = False,
+    recursive_case_search: bool = True,
+    case_ids: Optional[Sequence[str]] = None,
+    max_cases: Optional[int] = None,
+) -> List[InputCaseRecord]:
+    """
+    Discover input-only case records for inference (no revision targets).
+
+    A case is considered valid if it contains input clouds according to
+    `xyz_location_mode`.
+    Directory naming parameters are provided from YAML `dataset.*` fields:
+    - `dataset.data_root`
+    - `dataset.xyz_dir_name`
+    - `dataset.recursive_case_search`
+    - `dataset.case_ids`
+    - `dataset.max_cases`
+
+    Supported layouts:
+    - Flat case:
+      `<data_root>/<case_id>/<xyz_dir_name>` when `xyz_location_mode=subdir`
+    - Variant/nested case:
+      `<data_root>/<case_id>/<variant>/<xyz_dir_name>` when recursive subdir search
+    - Case-root mode:
+      `<case>/*.xyz`
+
+    Args:
+        data_root: Root directory containing parsed cases.
+        xyz_dir_name: Name of per-case input directory when `xyz_location_mode`
+            includes subdir.
+        xyz_location_mode: `subdir|case_root|auto` for input cloud lookup.
+        recursive_case_search: If `True`, scan recursively with `rglob`,
+            allowing nested variant layouts.
+        case_ids: Optional whitelist of relative case ids to keep.
+            Examples: `["EXAMPLE"]`, `["EXAMPLE/v2"]`.
+        max_cases: Optional cap after sorting by `case_id`.
+
+    Returns:
+        Sorted list of `InputCaseRecord` entries.
+
+    Raises:
+        FileNotFoundError: If `data_root` does not exist.
+    """
+    if not data_root.exists():
+        raise FileNotFoundError(f"Data root does not exist: {data_root}")
+
+    case_filter = _build_case_filter(case_ids)
+    if recursive_case_search:
+        case_dirs = _discover_candidate_case_dirs(
+            data_root=data_root,
+            xyz_dir_name=xyz_dir_name,
+            xyz_location_mode=xyz_location_mode,
+            recursive_case_search=True,
+        )
+    else:
+        case_dirs = _discover_candidate_case_dirs(
+            data_root=data_root,
+            xyz_dir_name=xyz_dir_name,
+            xyz_location_mode=xyz_location_mode,
+            recursive_case_search=False,
+        )
+
+    records: List[InputCaseRecord] = []
+    missing_directions: List[str] = []
+    for case_dir in case_dirs:
+        xyz_dir = resolve_xyz_path(
+            case_dir=case_dir,
+            location_mode=xyz_location_mode,
+            xyz_dir_name=xyz_dir_name,
+        )
+        if xyz_dir is None:
+            continue
+        rel_case_id = case_dir.relative_to(data_root).as_posix()
+        if not _case_id_matches_filter(rel_case_id, case_filter):
+            continue
+        direction_path: Optional[Path] = None
+        if bool(use_tooth_directions):
+            direction_path = resolve_directions_path(
+                case_dir=case_dir,
+                location_mode=tooth_directions_location_mode,
+                tooth_directions_dir_name=tooth_directions_dir_name,
+                tooth_directions_filename=tooth_directions_filename,
+            )
+            if direction_path is None and bool(tooth_directions_required):
+                missing_directions.append(rel_case_id)
+                continue
+        records.append(
+            InputCaseRecord(
+                case_id=rel_case_id, xyz_dir=xyz_dir, directions_path=direction_path
+            )
+        )
+
+    if missing_directions and bool(tooth_directions_required):
+        preview = ", ".join(missing_directions[:5])
+        tail = (
+            ""
+            if len(missing_directions) <= 5
+            else f" ... (+{len(missing_directions)-5} more)"
+        )
+        raise FileNotFoundError(
+            "Direction JSON is required but missing for discovered inference cases. "
+            f"filename={tooth_directions_filename}, examples=[{preview}]{tail}"
+        )
+
+    records = sorted(records, key=lambda r: r.case_id)
+    if max_cases is not None and max_cases > 0:
+        records = records[:max_cases]
+    return records
+
+
+class ParsedRevisionDataset(Dataset):
+    """
+    Supervised Reference dataset: input tooth clouds + one selected revision target.
+
+    One dataset item corresponds to one `CaseRecord`:
+    - input geometry: `xyz_obs/*.xyz` clouds (parsed per tooth)
+    - target transforms: one selected `revision*.json` file
+
+    Processing pipeline per item (`__getitem__`):
+    1. Load all available tooth clouds from `rec.xyz_dir`.
+    2. Run `preprocess_case(...)` to build fixed-shape model inputs:
+       - sampled/centered clouds
+       - per-tooth centers
+       - tooth presence mask
+       - normalization scale/shift metadata
+    3. Load revision transforms and convert them into supervision tensors:
+       - `target_q` (quaternion per tooth)
+       - `target_t` (normalized center-delta target per tooth)
+       - `target_tooth_mask` (which teeth have valid target in revision)
+    4. Attach case metadata (`case_id`, `revision_name`).
+
+    Tooth id conventions:
+    - `tooth_label_ids`: anatomical tooth ids from `preprocess_cfg.tooth_ids_order`
+      (for debug/analysis).
+    - `tooth_ids`: model slot ids `[0..T-1]` used by tooth-id embedding.
+
+    Missing-data behavior:
+    - If a tooth cloud is missing in input, `tooth_mask` is `False`.
+    - If a tooth transform is missing in revision JSON, `target_tooth_mask` is `False`
+      and default identity/zero targets are kept for that slot.
+
+    Returned dictionary keys (core):
+    - Inputs: `sampled_centered_pcds`, `centers`, `tooth_mask`, `tooth_ids`, `jaw_ids`
+    - Targets: `target_q`, `target_t`, `target_tooth_mask`
+    - Metadata: `tooth_label_ids`, `case_id`, `revision_name`
+
+    Attributes:
+        records: Materialized list of `CaseRecord` used as dataset index space.
+        preprocess_cfg: `PreprocessConfig` used by `preprocess_case(...)`.
+        tooth_ids_order: Resolved anatomical tooth-id order (for example
+            `[1,2,...,32]`) copied from `preprocess_cfg.tooth_ids_order`.
+            This defines slot-to-tooth mapping:
+            - slot `i` in model tensors corresponds to tooth id `tooth_ids_order[i]`
+            - same order is used for input packing and target transform lookup.
+
+    The output is compatible with `train.py::compute_loss_dict`.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[CaseRecord],
+        preprocess_cfg: PreprocessConfig,
+        use_tooth_directions: bool = False,
+        tooth_directions_required: bool = False,
+        tooth_key_aliases: Optional[Sequence[str]] = None,
+        occlusal_key_aliases: Optional[Sequence[str]] = None,
+        buccal_key_aliases: Optional[Sequence[str]] = None,
+    ) -> None:
+        """
+        Initialize supervised dataset.
+
+        Args:
+            records: Discovered supervised case records. Each record points to
+                one case input folder (`xyz_dir`) and one selected target
+                revision file (`revision_path`).
+            preprocess_cfg: Preprocessing configuration that already contains
+                resolved `tooth_ids_order`.
+                Important: `tooth_ids_order` is treated as required here and is
+                validated via `_require_preprocess_tooth_order(...)`.
+                Its values are stored into `self.tooth_ids_order` and later used
+                to:
+                - emit `tooth_label_ids` (anatomical ids)
+                - build `tooth_ids` as `[0..T-1]` slot indices
+                - map revision transforms by tooth id into model slots.
+        """
+        self.records = list(records)
+        self.preprocess_cfg = preprocess_cfg
+        self.tooth_ids_order = _require_preprocess_tooth_order(preprocess_cfg)
+        self.use_tooth_directions = bool(use_tooth_directions)
+        self.tooth_directions_required = bool(tooth_directions_required)
+        self.tooth_key_aliases = tuple(
+            tooth_key_aliases or ("tooth_id", "tooth", "id", "toothId", "name", "label")
+        )
+        self.occlusal_key_aliases = tuple(
+            occlusal_key_aliases
+            or (
+                "occlusal",
+                "occlusal_dir",
+                "occlusal_direction",
+                "occlusalVector",
+                "occlusal_vector",
+            )
+        )
+        self.buccal_key_aliases = tuple(
+            buccal_key_aliases
+            or (
+                "buccal",
+                "buccal_dir",
+                "buccal_direction",
+                "buccalVector",
+                "buccal_vector",
+            )
+        )
+        self._direction_logged_case_ids: set[str] = set()
+
+    def __len__(self) -> int:
+        """Return number of supervised cases in dataset."""
+        return len(self.records)
+
+    def __getitem__(self, index: int) -> Dict[str, torch.Tensor | str]:
+        """
+        Build one supervised training sample by index.
+
+        Args:
+            index: Zero-based dataset index.
+
+        Returns:
+            Dictionary with model inputs, supervision targets, and metadata.
+
+            Input keys from `preprocess_case(...)`:
+            - `sampled_centered_pcds` (`float32`, `(T, P, 3)`):
+              per-tooth sampled cloud, tooth-centered and case-normalized.
+            - `centers` (`float32`, `(T, 3)`):
+              per-tooth centers in normalized coordinate system.
+            - `tooth_mask` (`bool`, `(T,)`):
+              `True` where input tooth cloud exists in `xyz_obs`.
+            - `jaw_ids` (`long`, `(T,)`):
+              jaw slot id per tooth slot (default convention from preprocessing).
+            - `normalization_scale_xyz` (`float32`, `(3,)`):
+              axis-wise scale used for case normalization.
+            - `normalization_shift` (`float32`, `(3,)`):
+              axis-wise shift used for case normalization.
+
+            Additional input-id keys:
+            - `tooth_label_ids` (`long`, `(T,)`):
+              anatomical tooth ids in slot order (`self.tooth_ids_order`).
+            - `tooth_ids` (`long`, `(T,)`):
+              model slot ids `[0..T-1]` for embedding lookup.
+
+            Target keys (built from `revision*.json`):
+            - `target_q` (`float32`, `(T, 4)`):
+              target rotation quaternion `(w, x, y, z)` per slot.
+            - `target_t` (`float32`, `(T, 3)`):
+              target center delta in normalized coordinates per slot.
+            - `target_tooth_mask` (`bool`, `(T,)`):
+              `True` where revision contains valid transform for that tooth.
+
+            Metadata keys:
+            - `case_id` (`str`): case identifier relative to dataset root.
+            - `revision_name` (`str`): selected revision filename
+              (for example `revision1.json`).
+        """
+        rec = self.records[index]
+        raw_teeth = _load_xyz_teeth(rec.xyz_dir)
+
+        # Build model input tensors from parsed clouds.
+        item = preprocess_case(
+            raw_teeth=raw_teeth,
+            cfg=self.preprocess_cfg,
+        )
+        # Model tooth-id embedding expects 0-based slot indices [0..T-1].
+        # Keep original anatomical ids (for debug/analysis) in a separate field.
+        item["tooth_label_ids"] = torch.as_tensor(
+            self.tooth_ids_order, dtype=torch.long
+        )
+        item["tooth_ids"] = torch.arange(len(self.tooth_ids_order), dtype=torch.long)
+        occ_dirs, buc_dirs = _resolve_case_direction_tensors(
+            case_id=rec.case_id,
+            directions_path=rec.directions_path,
+            tooth_ids_order=self.tooth_ids_order,
+            tooth_mask=item["tooth_mask"],
+            normalization_scale_xyz=item["normalization_scale_xyz"],
+            preprocess_cfg=self.preprocess_cfg,
+            use_tooth_directions=self.use_tooth_directions,
+            tooth_directions_required=self.tooth_directions_required,
+            tooth_key_aliases=self.tooth_key_aliases,
+            occlusal_key_aliases=self.occlusal_key_aliases,
+            buccal_key_aliases=self.buccal_key_aliases,
+            logged_case_ids=self._direction_logged_case_ids,
+        )
+        item["occlusal_dirs"] = occ_dirs
+        item["buccal_dirs"] = buc_dirs
+
+        # Load selected revision transforms.
+        xf_map = _load_revision_xf(rec.revision_path)
+
+        num_teeth = len(self.tooth_ids_order)
+        target_q = torch.zeros((num_teeth, 4), dtype=torch.float32)
+        target_q[:, 0] = 1.0  # Identity quaternion default.
+        target_t = torch.zeros((num_teeth, 3), dtype=torch.float32)
+        target_tooth_mask = torch.zeros((num_teeth,), dtype=torch.bool)
+
+        # Reconstruct raw input centers from normalized centers:
+        # center_raw = center_norm * scale + shift
+        centers_norm = item["centers"]
+        shift = item["normalization_shift"]
+        scale_xyz = item["normalization_scale_xyz"]
+        centers_raw = centers_norm * scale_xyz.view(1, 3) + shift.view(1, 3)
+
+        for slot, tooth_id in enumerate(self.tooth_ids_order):
+            xf = xf_map.get(int(tooth_id))
+            if xf is None:
+                continue
+            r, b = xf
+            # Convert rotation matrix -> quaternion in (w, x, y, z).
+            q = matrix_to_quaternion(r.unsqueeze(0)).squeeze(0)
+
+            # Revision transform is defined in world coordinates:
+            # p_out = R * p_in + b
+            # For centered local tooth cloud x = p_in - center_in:
+            # p_out = R*x + (R*center_in + b)
+            center_in_raw = centers_raw[slot]
+            center_out_raw = r @ center_in_raw + b
+            # Translation target is center delta in normalized space:
+            # delta_norm = (center_out_raw - center_in_raw) / scale_xyz
+            # Shift cancels out because this is a difference.
+            center_delta_norm = (center_out_raw - center_in_raw) / scale_xyz
+
+            target_q[slot] = q
+            target_t[slot] = center_delta_norm
+            target_tooth_mask[slot] = True
+
+        item["target_q"] = target_q
+        item["target_t"] = target_t
+        item["target_tooth_mask"] = target_tooth_mask
+        item["case_id"] = rec.case_id
+        item["revision_name"] = rec.revision_path.name
+        return item
+
+
+class ParsedInputDataset(Dataset):
+    """
+    Input-only Reference dataset for real inference without ground truth.
+
+    Each dataset item corresponds to one `InputCaseRecord` and contains only
+    model-ready input tensors produced by `preprocess_case(...)`.
+
+    Per-item pipeline:
+    1. Load all available tooth clouds from `xyz_dir`.
+    2. Run `preprocess_case(...)` with configured sampling/centering/normalization.
+    3. Attach two tooth-id views:
+       - `tooth_ids`: model slot ids `[0..T-1]` for embeddings
+       - `tooth_label_ids`: original anatomical ids from `tooth_ids_order`
+    4. Attach `case_id` metadata.
+
+    Returned dictionary (core keys):
+    - `sampled_centered_pcds`, `centers`, `tooth_mask`, `jaw_ids`
+    - `normalization_scale_xyz`, `normalization_shift`
+    - `tooth_ids`, `tooth_label_ids`, `case_id`
+
+    Attributes:
+        records: Materialized list of `InputCaseRecord` used as dataset index space.
+        preprocess_cfg: `PreprocessConfig` used by `preprocess_case(...)`.
+        tooth_ids_order: Resolved anatomical tooth-id order copied from
+            `preprocess_cfg.tooth_ids_order`. Defines slot-to-tooth mapping
+            during inference output assembly.
+
+    This dataset is used by `build_inference_loader(...)`.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[InputCaseRecord],
+        preprocess_cfg: PreprocessConfig,
+        use_tooth_directions: bool = False,
+        tooth_directions_required: bool = False,
+        tooth_key_aliases: Optional[Sequence[str]] = None,
+        occlusal_key_aliases: Optional[Sequence[str]] = None,
+        buccal_key_aliases: Optional[Sequence[str]] = None,
+    ) -> None:
+        """
+        Initialize input-only dataset for real inference.
+
+        Args:
+            records: Discovered input-only case records (no revision targets).
+            preprocess_cfg: Preprocessing configuration with resolved
+                `tooth_ids_order`.
+                The order is validated and saved to `self.tooth_ids_order` so
+                inference outputs keep consistent slot semantics:
+                - slot ids `0..T-1` for model
+                - anatomical ids from `tooth_ids_order` for interpretation.
+        """
+        self.records = list(records)
+        self.preprocess_cfg = preprocess_cfg
+        self.tooth_ids_order = _require_preprocess_tooth_order(preprocess_cfg)
+        self.use_tooth_directions = bool(use_tooth_directions)
+        self.tooth_directions_required = bool(tooth_directions_required)
+        self.tooth_key_aliases = tuple(
+            tooth_key_aliases or ("tooth_id", "tooth", "id", "toothId", "name", "label")
+        )
+        self.occlusal_key_aliases = tuple(
+            occlusal_key_aliases
+            or (
+                "occlusal",
+                "occlusal_dir",
+                "occlusal_direction",
+                "occlusalVector",
+                "occlusal_vector",
+            )
+        )
+        self.buccal_key_aliases = tuple(
+            buccal_key_aliases
+            or (
+                "buccal",
+                "buccal_dir",
+                "buccal_direction",
+                "buccalVector",
+                "buccal_vector",
+            )
+        )
+        self._direction_logged_case_ids: set[str] = set()
+
+    def __len__(self) -> int:
+        """Return number of inference cases in dataset."""
+        return len(self.records)
+
+    def __getitem__(self, index: int) -> Dict[str, torch.Tensor | str]:
+        """
+        Build one inference sample by index.
+
+        Args:
+            index: Zero-based dataset index.
+
+        Returns:
+            Dictionary with model input tensors and metadata.
+
+            Input keys from `preprocess_case(...)`:
+            - `sampled_centered_pcds` (`float32`, `(T, P, 3)`):
+              per-tooth sampled cloud, tooth-centered and case-normalized.
+            - `centers` (`float32`, `(T, 3)`):
+              per-tooth centers in normalized coordinate system.
+            - `tooth_mask` (`bool`, `(T,)`):
+              `True` where input tooth cloud exists in `xyz_obs`.
+            - `jaw_ids` (`long`, `(T,)`):
+              jaw slot id per tooth slot (default convention from preprocessing).
+            - `normalization_scale_xyz` (`float32`, `(3,)`):
+              axis-wise scale used for case normalization.
+            - `normalization_shift` (`float32`, `(3,)`):
+              axis-wise shift used for case normalization.
+
+            Additional id/meta keys:
+            - `tooth_label_ids` (`long`, `(T,)`):
+              anatomical tooth ids in slot order (`self.tooth_ids_order`).
+            - `tooth_ids` (`long`, `(T,)`):
+              model slot ids `[0..T-1]` for embedding lookup.
+            - `case_id` (`str`): case identifier relative to dataset root.
+        """
+        rec = self.records[index]
+        raw_teeth = _load_xyz_teeth(rec.xyz_dir)
+        item = preprocess_case(
+            raw_teeth=raw_teeth,
+            cfg=self.preprocess_cfg,
+        )
+        # Keep model ids 0-based for embedding, preserve anatomical ids separately.
+        item["tooth_label_ids"] = torch.as_tensor(
+            self.tooth_ids_order, dtype=torch.long
+        )
+        item["tooth_ids"] = torch.arange(len(self.tooth_ids_order), dtype=torch.long)
+        occ_dirs, buc_dirs = _resolve_case_direction_tensors(
+            case_id=rec.case_id,
+            directions_path=rec.directions_path,
+            tooth_ids_order=self.tooth_ids_order,
+            tooth_mask=item["tooth_mask"],
+            normalization_scale_xyz=item["normalization_scale_xyz"],
+            preprocess_cfg=self.preprocess_cfg,
+            use_tooth_directions=self.use_tooth_directions,
+            tooth_directions_required=self.tooth_directions_required,
+            tooth_key_aliases=self.tooth_key_aliases,
+            occlusal_key_aliases=self.occlusal_key_aliases,
+            buccal_key_aliases=self.buccal_key_aliases,
+            logged_case_ids=self._direction_logged_case_ids,
+        )
+        item["occlusal_dirs"] = occ_dirs
+        item["buccal_dirs"] = buc_dirs
+        item["case_id"] = rec.case_id
+        return item
+
+
+def _load_precomputed_sample(
+    sample_path: Path,
+) -> tuple[Dict[str, object], Dict[str, object]]:
+    """
+    Load one precomputed sample payload from disk.
+
+    Supported payload layouts:
+    - {"sample": {...}, "meta": {...}}  (preferred)
+    - {...} (legacy: sample dict only)
+
+    Args:
+        sample_path: Path to `.pt` file.
+
+    Returns:
+        Tuple `(sample_dict, meta_dict)` where:
+        - `sample_dict`: model-ready tensors/metadata fields used by datasets
+        - `meta_dict`: auxiliary metadata (for example `preprocess_hash`)
+
+    Raises:
+        ValueError: If loaded payload does not contain a dictionary sample.
+
+    Notes:
+        This helper does not enforce any key schema in `sample_dict`.
+        Schema checks are performed by downstream consumers (`__getitem__` and
+        training/inference pipelines).
+    """
+    payload = torch.load(sample_path, map_location="cpu")
+    if isinstance(payload, dict) and "sample" in payload:
+        sample = payload.get("sample", {})
+        meta = payload.get("meta", {})
+    else:
+        sample = payload
+        meta = {}
+
+    if not isinstance(sample, dict):
+        raise ValueError(f"Invalid precomputed sample in {sample_path}: expected dict")
+    if not isinstance(meta, dict):
+        meta = {}
+    return dict(sample), dict(meta)
+
+
+def _validate_precomputed_direction_schema(
+    *,
+    case_id: str,
+    sample_path: Path,
+    sample: Mapping[str, object],
+    meta: Mapping[str, object],
+    use_tooth_directions: bool,
+) -> None:
+    """
+    Validate direction-related keys/metadata for precomputed samples.
+    """
+    if not bool(use_tooth_directions):
+        return
+    missing = [k for k in ("occlusal_dirs", "buccal_dirs") if k not in sample]
+    if missing:
+        missing_str = ", ".join(missing)
+        raise ValueError(
+            "Precomputed sample is missing direction tensors required by current config. "
+            f"case={case_id}, file={sample_path}, missing=[{missing_str}]. "
+            "Recompute precomputed dataset with direction features enabled."
+        )
+    schema_version = str(meta.get("sample_schema_version", ""))
+    if schema_version != DIRECTION_SAMPLE_SCHEMA_VERSION:
+        raise ValueError(
+            "Precomputed sample direction schema mismatch: "
+            f"case={case_id}, file={sample_path}, schema={schema_version}, "
+            f"expected={DIRECTION_SAMPLE_SCHEMA_VERSION}. Recompute precomputed dataset."
+        )
+
+
+class PrecomputedRevisionDataset(Dataset):
+    """
+    Dataset over precomputed supervised samples (`.pt` payloads).
+
+    Each item returns model-ready tensors equivalent to
+    `ParsedRevisionDataset.__getitem__`, but loaded directly from cached files
+    without running raw parsing/FPS/normalization on-the-fly.
+
+    Expected sample content (core keys):
+    - inputs: `sampled_centered_pcds`, `centers`, `tooth_mask`, `tooth_ids`, `jaw_ids`
+    - normalization: `normalization_scale_xyz`, `normalization_shift`
+    - targets: `target_q`, `target_t`, `target_tooth_mask`
+    - optional metadata: `tooth_label_ids`, `case_id`, `revision_name`
+
+    Hash-check behavior:
+    - if `enforce_preprocess_hash=True` and `expected_preprocess_hash` is set,
+      `meta.preprocess_hash` in sample must match expected value.
+    - mismatch raises `ValueError` immediately to avoid silent train/data drift.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[PrecomputedRecord],
+        expected_preprocess_hash: Optional[str] = None,
+        enforce_preprocess_hash: bool = True,
+        use_tooth_directions: bool = False,
+    ) -> None:
+        """
+        Initialize precomputed supervised dataset.
+
+        Args:
+            records: Sequence of precomputed sample descriptors.
+            expected_preprocess_hash: Optional hash expected by current runtime.
+                Usually derived from current `PreprocessConfig`.
+            enforce_preprocess_hash: Whether to validate sample hash against
+                `expected_preprocess_hash`.
+        """
+        self.records = list(records)
+        self.expected_preprocess_hash = expected_preprocess_hash
+        self.enforce_preprocess_hash = enforce_preprocess_hash
+        self.use_tooth_directions = bool(use_tooth_directions)
+
+    def __len__(self) -> int:
+        """Return number of precomputed supervised samples."""
+        return len(self.records)
+
+    def __getitem__(self, index: int) -> Dict[str, object]:
+        """
+        Load one precomputed supervised sample by index.
+
+        Args:
+            index: Zero-based dataset index.
+
+        Returns:
+            Dictionary with model inputs, targets, and case metadata.
+            Guaranteed additions:
+            - `case_id`: taken from `PrecomputedRecord.case_id`
+            - `revision_name`: taken from `PrecomputedRecord.revision_name`
+
+        Raises:
+            ValueError: If preprocess hash validation is enabled and sample hash
+                does not match `expected_preprocess_hash`.
+        """
+        rec = self.records[index]
+        sample, meta = _load_precomputed_sample(rec.sample_path)
+
+        if self.enforce_preprocess_hash and self.expected_preprocess_hash is not None:
+            actual = meta.get("preprocess_hash", None)
+            if actual != self.expected_preprocess_hash:
+                raise ValueError(
+                    "Precomputed sample hash mismatch: "
+                    f"case={rec.case_id}, file={rec.sample_path}, "
+                    f"expected={self.expected_preprocess_hash}, actual={actual}"
+                )
+        _validate_precomputed_direction_schema(
+            case_id=rec.case_id,
+            sample_path=rec.sample_path,
+            sample=sample,
+            meta=meta,
+            use_tooth_directions=self.use_tooth_directions,
+        )
+
+        sample["case_id"] = rec.case_id
+        sample["revision_name"] = rec.revision_name
+        return sample
+
+
+class PrecomputedInputDataset(Dataset):
+    """
+    Input-only view over precomputed samples.
+
+    This dataset is used for inference without ground-truth targets.
+    It loads cached samples and drops target-only keys so output schema matches
+    `ParsedInputDataset`.
+
+    Removed keys:
+    - `target_q`
+    - `target_t`
+    - `target_tooth_mask`
+    - `revision_name`
+    """
+
+    _DROP_KEYS = {"target_q", "target_t", "target_tooth_mask", "revision_name"}
+
+    def __init__(
+        self,
+        records: Sequence[PrecomputedRecord],
+        expected_preprocess_hash: Optional[str] = None,
+        enforce_preprocess_hash: bool = True,
+        use_tooth_directions: bool = False,
+    ) -> None:
+        """
+        Initialize precomputed input-only dataset.
+
+        Args:
+            records: Sequence of precomputed sample descriptors.
+            expected_preprocess_hash: Optional hash expected by current runtime.
+            enforce_preprocess_hash: Whether to validate sample hash.
+        """
+        self.records = list(records)
+        self.expected_preprocess_hash = expected_preprocess_hash
+        self.enforce_preprocess_hash = enforce_preprocess_hash
+        self.use_tooth_directions = bool(use_tooth_directions)
+
+    def __len__(self) -> int:
+        """Return number of precomputed input samples."""
+        return len(self.records)
+
+    def __getitem__(self, index: int) -> Dict[str, object]:
+        """
+        Load one precomputed input sample by index.
+
+        Args:
+            index: Zero-based dataset index.
+
+        Returns:
+            Dictionary with input tensors and metadata.
+            Target-only keys are removed before returning.
+            Guaranteed addition:
+            - `case_id`: from `PrecomputedRecord.case_id`.
+
+        Raises:
+            ValueError: If preprocess hash validation is enabled and sample hash
+                does not match `expected_preprocess_hash`.
+        """
+        rec = self.records[index]
+        sample, meta = _load_precomputed_sample(rec.sample_path)
+
+        if self.enforce_preprocess_hash and self.expected_preprocess_hash is not None:
+            actual = meta.get("preprocess_hash", None)
+            if actual != self.expected_preprocess_hash:
+                raise ValueError(
+                    "Precomputed sample hash mismatch: "
+                    f"case={rec.case_id}, file={rec.sample_path}, "
+                    f"expected={self.expected_preprocess_hash}, actual={actual}"
+                )
+        _validate_precomputed_direction_schema(
+            case_id=rec.case_id,
+            sample_path=rec.sample_path,
+            sample=sample,
+            meta=meta,
+            use_tooth_directions=self.use_tooth_directions,
+        )
+
+        for key in self._DROP_KEYS:
+            sample.pop(key, None)
+        sample["case_id"] = rec.case_id
+        return sample
+
+
+def collate_case_batch(batch: Sequence[Mapping[str, object]]) -> Dict[str, object]:
+    """
+    Collate list of case dictionaries into one mini-batch dictionary.
+
+    Behavior:
+    - tensor fields: stacked along batch dimension (`dim=0`)
+    - non-tensor fields (typically strings): converted to python lists
+
+    Args:
+        batch: Sequence of per-item mappings returned by dataset `__getitem__`.
+            All items are expected to share the same key set and tensor shapes.
+
+    Returns:
+        Dictionary with same keys as individual items:
+        - tensors become batched tensors `(B, ...)`
+        - non-tensors become `list[...]` with length `B`
+
+    Raises:
+        ValueError: If `batch` is empty.
+    """
+    if len(batch) == 0:
+        raise ValueError("Cannot collate empty batch")
+
+    out: Dict[str, object] = {}
+    keys = batch[0].keys()
+    for key in keys:
+        values = [sample[key] for sample in batch]
+        if torch.is_tensor(values[0]):
+            out[key] = torch.stack(values, dim=0)
+        else:
+            out[key] = list(values)
+    return out
+
+
+RecordT = TypeVar("RecordT")
+DIRECTION_SAMPLE_SCHEMA_VERSION = "direction_features.v1"
+
+
+def _split_records(
+    records: Sequence[RecordT],
+    val_fraction: float,
+    seed: int,
+) -> Tuple[List[RecordT], List[RecordT]]:
+    """
+    Deterministically split discovered records into train/validation subsets.
+
+    Split rules:
+    - if `len(records) <= 1` or `val_fraction <= 0`, validation set is empty
+    - otherwise `val_count = round(len(records) * val_fraction)`
+    - `val_count` is clamped to `[1, len(records)-1]`
+    - random selection is deterministic due to `seed`
+
+    Args:
+        records: Source list/sequence of discovered records.
+        val_fraction: Fraction of samples to allocate to validation.
+        seed: Random seed used for deterministic permutation.
+
+    Returns:
+        Tuple `(train_records, val_records)` with the same record type.
+    """
+    records = list(records)
+    if len(records) <= 1 or val_fraction <= 0.0:
+        return records, []
+
+    val_count = int(round(len(records) * val_fraction))
+    val_count = max(1, min(val_count, len(records) - 1))
+
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(len(records), generator=g).tolist()
+    val_idx = set(perm[:val_count])
+
+    train_records = [r for i, r in enumerate(records) if i not in val_idx]
+    val_records = [r for i, r in enumerate(records) if i in val_idx]
+    return train_records, val_records
+
+
+def _resolve_preprocess_tooth_order(module_cfg: ModuleConfig) -> List[int]:
+    """
+    Resolve tooth slot order used consistently by preprocessing and datasets.
+
+    Resolution strategy:
+    1. If `module_cfg.preprocessing.tooth_ids_order` is explicitly set,
+       use it as-is.
+    2. Otherwise build Reference default `[1, 2, ..., num_teeth]`.
+
+    Args:
+        module_cfg: Full module config loaded from YAML.
+
+    Returns:
+        List of anatomical tooth ids with length `num_teeth`.
+
+    Notes:
+        This mapping defines how model slot index `slot` corresponds to
+        anatomical tooth id `tooth_id` in datasets and target assembly.
+    """
+    if module_cfg.preprocessing.tooth_ids_order is not None:
+        return list(module_cfg.preprocessing.tooth_ids_order)
+    return list(range(1, module_cfg.preprocessing.num_teeth + 1))
+
+
+def _require_preprocess_tooth_order(preprocess_cfg: PreprocessConfig) -> List[int]:
+    """
+    Validate and return `tooth_ids_order` from preprocessing config.
+
+    In this project the order is injected before dataset construction and then
+    treated as required during runtime.
+
+    Args:
+        preprocess_cfg: Prepared preprocessing config.
+
+    Returns:
+        Validated tooth id order list.
+
+    Raises:
+        ValueError: If `tooth_ids_order` is missing or has wrong length.
+    """
+    if preprocess_cfg.tooth_ids_order is None:
+        raise ValueError("preprocess_cfg.tooth_ids_order must be set")
+    tooth_ids_order = list(preprocess_cfg.tooth_ids_order)
+    if len(tooth_ids_order) != preprocess_cfg.num_teeth:
+        raise ValueError(
+            "tooth_ids_order length must match preprocessing.num_teeth: "
+            f"{len(tooth_ids_order)} vs {preprocess_cfg.num_teeth}"
+        )
+    return tooth_ids_order
+
+
+def build_direction_hash_payload(module_cfg: ModuleConfig) -> Dict[str, object]:
+    """
+    Build deterministic payload for direction-related schema/hash checks.
+    """
+    return {
+        "use_tooth_directions": bool(module_cfg.dataset.use_tooth_directions),
+        "xyz_location_mode": str(module_cfg.dataset.xyz_location_mode),
+        "revision_location_mode": str(module_cfg.dataset.revision_location_mode),
+        "tooth_directions_location_mode": str(
+            module_cfg.dataset.tooth_directions_location_mode
+        ),
+        "tooth_directions_dir_name": str(module_cfg.dataset.tooth_directions_dir_name),
+        "tooth_directions_filename": str(module_cfg.dataset.tooth_directions_filename),
+        "tooth_directions_required": bool(module_cfg.dataset.tooth_directions_required),
+        "tooth_direction_tooth_key_aliases": list(
+            module_cfg.dataset.tooth_direction_tooth_key_aliases
+        ),
+        "tooth_direction_occlusal_key_aliases": list(
+            module_cfg.dataset.tooth_direction_occlusal_key_aliases
+        ),
+        "tooth_direction_buccal_key_aliases": list(
+            module_cfg.dataset.tooth_direction_buccal_key_aliases
+        ),
+        "direction_orthonorm_mode": str(
+            module_cfg.preprocessing.direction_orthonorm_mode
+        ),
+        "direction_unit_norm": bool(module_cfg.preprocessing.direction_unit_norm),
+        "direction_eps_norm": float(module_cfg.preprocessing.direction_eps_norm),
+        "direction_eps_orth": float(module_cfg.preprocessing.direction_eps_orth),
+        "direction_on_fail": str(module_cfg.preprocessing.direction_on_fail),
+        "direction_anisotropic_policy": str(
+            module_cfg.preprocessing.direction_anisotropic_policy
+        ),
+    }
+
+
+def compute_preprocess_hash(
+    preprocess_cfg: PreprocessConfig,
+    *,
+    direction_hash_payload: Optional[Mapping[str, object]] = None,
+) -> str:
+    """
+    Compute stable hash for preprocessing settings.
+
+    The hash is stored in precomputed sample metadata and used to verify that
+    runtime preprocessing expectations match cached tensors.
+
+    Args:
+        preprocess_cfg: Fully resolved preprocessing config.
+
+    Returns:
+        SHA-256 hex digest over normalized preprocessing payload.
+
+    Notes:
+        - Hash input is `preprocess_cfg.__dict__` serialized with sorted keys.
+        - Training/model/loss/runtime settings are intentionally NOT included.
+        - This means changing architecture or optimizer keeps the same hash,
+          while changing preprocessing parameters produces a new hash.
+    """
+    payload = dict(preprocess_cfg.__dict__)
+    if direction_hash_payload is not None:
+        payload["direction_hash_payload"] = dict(direction_hash_payload)
+    # Ensure deterministic JSON order and no non-serializable values.
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _resolve_preprocess_cfg(module_cfg: ModuleConfig) -> PreprocessConfig:
+    """
+    Build fully resolved preprocessing config with explicit `tooth_ids_order`.
+
+    Args:
+        module_cfg: Full module config loaded from YAML.
+
+    Returns:
+        `PreprocessConfig` ready for:
+        - raw preprocessing in datasets
+        - preprocess hash computation for precomputed validation
+
+    Notes:
+        If `tooth_ids_order` is not set in YAML, this helper injects project
+        default `[1..num_teeth]` to keep slot semantics explicit and stable.
+    """
+    tooth_ids_order = _resolve_preprocess_tooth_order(module_cfg)
+    preprocess_kwargs = dict(module_cfg.preprocessing_kwargs())
+    preprocess_kwargs["tooth_ids_order"] = tooth_ids_order
+    return PreprocessConfig(**preprocess_kwargs)
+
+
+def _validate_delta_center_contract(preprocess_cfg: PreprocessConfig) -> None:
+    """
+    Validate preprocessing requirements for delta-center translation semantics.
+
+    This v3 pipeline assumes per-tooth centered local point clouds and predicts
+    center deltas. With `center_each_tooth=False` the same formulas no longer
+    represent local rigid motion correctly.
+    """
+    if not preprocess_cfg.center_each_tooth:
+        raise ValueError(
+            "Delta-center translation mode in v3 requires preprocessing.center_each_tooth=true. "
+            "Set center_each_tooth=true in config."
+        )
+
+
+def discover_precomputed_records(
+    precomputed_root: Path,
+    revision_filename: Optional[str] = None,
+    case_ids: Optional[Sequence[str]] = None,
+    max_cases: Optional[int] = None,
+) -> List[PrecomputedRecord]:
+    """
+    Discover precomputed sample records from `index.json` or by file scan.
+
+    Preferred source is `<precomputed_root>/index.json` produced by
+    `precompute_dataset.py`.
+    Fallback mode scans `**/*.pt` when index is missing.
+
+    Expected `index.json` row format:
+    - `case_id`: relative case id (for example `EXAMPLE`, `EXAMPLE/v2`)
+    - `revision_name`: original revision file name (`revision1.json`)
+    - `sample_relpath`: sample path relative to `precomputed_root`
+
+    Args:
+        precomputed_root: Root folder with precomputed `.pt` samples.
+        revision_filename: Optional revision filter (`revision1.json`, etc).
+        case_ids: Optional whitelist of relative case ids.
+        max_cases: Optional unique-case cap after sorting.
+            Limit is applied by case id (not by total files), while preserving
+            deterministic order.
+
+    Returns:
+        Sorted list of `PrecomputedRecord` by `(case_id, revision_name)`.
+
+    Raises:
+        FileNotFoundError: If `precomputed_root` does not exist.
+    """
+    if not precomputed_root.exists():
+        raise FileNotFoundError(f"Precomputed root does not exist: {precomputed_root}")
+
+    case_filter = _build_case_filter(case_ids)
+    records: List[PrecomputedRecord] = []
+
+    index_path = precomputed_root / "index.json"
+    if index_path.exists():
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        entries = data.get("records", [])
+        for row in entries:
+            try:
+                case_id = str(row["case_id"])
+                rev_name = str(row["revision_name"])
+                rel_path = str(row["sample_relpath"])
+            except Exception:
+                continue
+            if not _case_id_matches_filter(case_id, case_filter):
+                continue
+            if revision_filename is not None and rev_name != revision_filename:
+                continue
+            sample_path = (precomputed_root / rel_path).resolve()
+            if not sample_path.exists():
+                continue
+            records.append(
+                PrecomputedRecord(
+                    case_id=case_id,
+                    revision_name=rev_name,
+                    sample_path=sample_path,
+                )
+            )
+    else:
+        # Fallback when index is missing: infer case/revision from path.
+        for sample_path in sorted(precomputed_root.rglob("*.pt")):
+            rel = sample_path.relative_to(precomputed_root)
+            if rel.parent == Path("."):
+                # Require at least case folder level for stable case id.
+                continue
+            case_id = rel.parent.as_posix()
+            rev_stem = sample_path.stem
+            rev_name = f"{rev_stem}.json"
+            if not _case_id_matches_filter(case_id, case_filter):
+                continue
+            if revision_filename is not None and rev_name != revision_filename:
+                continue
+            records.append(
+                PrecomputedRecord(
+                    case_id=case_id,
+                    revision_name=rev_name,
+                    sample_path=sample_path.resolve(),
+                )
+            )
+
+    records = sorted(records, key=lambda r: (r.case_id, r.revision_name))
+    if max_cases is not None and max_cases > 0:
+        # Keep deterministic first-N unique cases, preserving order.
+        kept: List[PrecomputedRecord] = []
+        seen_cases: set[str] = set()
+        for rec in records:
+            if rec.case_id not in seen_cases:
+                if len(seen_cases) >= max_cases:
+                    break
+                seen_cases.add(rec.case_id)
+            kept.append(rec)
+        records = kept
+    return records
+
+
+def build_training_dataloaders(
+    module_cfg: ModuleConfig,
+    base_dir: Optional[Path] = None,
+) -> Tuple[DataLoader, Optional[DataLoader], Dict[str, object]]:
+    """
+    Build supervised train/validation dataloaders for Reference training.
+
+    Data source modes:
+    - `dataset.source='raw'`:
+      discover raw case folders and preprocess on-the-fly in dataset.
+    - `dataset.source='precomputed'`:
+      load cached `.pt` samples produced by `precompute_dataset.py`.
+
+    Args:
+        module_cfg: Full YAML configuration.
+        base_dir: Optional base directory for resolving relative
+            `dataset.data_root` / `dataset.precomputed_root`.
+
+    Returns:
+        Tuple `(train_loader, val_loader_or_none, info_dict)` where:
+        - `train_loader`: always present
+        - `val_loader_or_none`: `None` when no validation records exist
+        - `info_dict`: summary metadata for logging/debug:
+            - `data_root`
+            - `source` (`raw|precomputed`)
+            - `total_cases`, `train_cases`, `val_cases`
+            - `revision_filename`
+            - `tooth_ids_order`
+            - `preprocess_hash`
+
+    Raises:
+        RuntimeError: If no valid supervised cases are found.
+    """
+    preprocess_cfg = _resolve_preprocess_cfg(module_cfg)
+    _validate_delta_center_contract(preprocess_cfg)
+    direction_hash_payload = build_direction_hash_payload(module_cfg)
+    preprocess_hash = compute_preprocess_hash(
+        preprocess_cfg,
+        direction_hash_payload=direction_hash_payload,
+    )
+
+    if module_cfg.dataset.source == "precomputed":
+        precomputed_root = Path(module_cfg.dataset.precomputed_root)
+        if not precomputed_root.is_absolute() and base_dir is not None:
+            precomputed_root = (base_dir / precomputed_root).resolve()
+
+        records = discover_precomputed_records(
+            precomputed_root=precomputed_root,
+            revision_filename=module_cfg.dataset.revision_filename,
+            case_ids=module_cfg.dataset.case_ids,
+            max_cases=module_cfg.dataset.max_cases,
+        )
+        if len(records) == 0:
+            raise RuntimeError(
+                "No precomputed samples found. Check dataset.precomputed_root/revision/case_ids. "
+                f"Resolved precomputed_root={precomputed_root}"
+            )
+
+        train_records, val_records = _split_records(
+            records=records,
+            val_fraction=module_cfg.dataset.val_fraction,
+            seed=module_cfg.dataset.split_seed,
+        )
+        expected_hash = module_cfg.dataset.expected_preprocess_hash or preprocess_hash
+        train_ds = PrecomputedRevisionDataset(
+            records=train_records,
+            expected_preprocess_hash=expected_hash,
+            enforce_preprocess_hash=module_cfg.dataset.enforce_preprocess_hash,
+            use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+        )
+        val_ds = (
+            PrecomputedRevisionDataset(
+                records=val_records,
+                expected_preprocess_hash=expected_hash,
+                enforce_preprocess_hash=module_cfg.dataset.enforce_preprocess_hash,
+                use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+            )
+            if len(val_records) > 0
+            else None
+        )
+        data_root_info = str(precomputed_root)
+    else:
+        data_root = Path(module_cfg.dataset.data_root)
+        if not data_root.is_absolute() and base_dir is not None:
+            data_root = (base_dir / data_root).resolve()
+
+        records = discover_case_records(
+            data_root=data_root,
+            xyz_dir_name=module_cfg.dataset.xyz_dir_name,
+            xyz_location_mode=module_cfg.dataset.xyz_location_mode,
+            revisions_dir_name=module_cfg.dataset.revisions_dir_name,
+            revision_location_mode=module_cfg.dataset.revision_location_mode,
+            revision_filename=module_cfg.dataset.revision_filename,
+            use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+            tooth_directions_dir_name=module_cfg.dataset.tooth_directions_dir_name,
+            tooth_directions_location_mode=module_cfg.dataset.tooth_directions_location_mode,
+            tooth_directions_filename=module_cfg.dataset.tooth_directions_filename,
+            tooth_directions_required=module_cfg.dataset.tooth_directions_required,
+            recursive_case_search=module_cfg.dataset.recursive_case_search,
+            case_ids=module_cfg.dataset.case_ids,
+            max_cases=module_cfg.dataset.max_cases,
+        )
+        if len(records) == 0:
+            raise RuntimeError(
+                "No valid cases found. Check data_root/xyz_dir/revision filename. "
+                f"Resolved data_root={data_root}"
+            )
+
+        train_records, val_records = _split_records(
+            records=records,
+            val_fraction=module_cfg.dataset.val_fraction,
+            seed=module_cfg.dataset.split_seed,
+        )
+        train_ds = ParsedRevisionDataset(
+            records=train_records,
+            preprocess_cfg=preprocess_cfg,
+            use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+            tooth_directions_required=module_cfg.dataset.tooth_directions_required,
+            tooth_key_aliases=module_cfg.dataset.tooth_direction_tooth_key_aliases,
+            occlusal_key_aliases=module_cfg.dataset.tooth_direction_occlusal_key_aliases,
+            buccal_key_aliases=module_cfg.dataset.tooth_direction_buccal_key_aliases,
+        )
+        val_ds = (
+            ParsedRevisionDataset(
+                records=val_records,
+                preprocess_cfg=preprocess_cfg,
+                use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+                tooth_directions_required=module_cfg.dataset.tooth_directions_required,
+                tooth_key_aliases=module_cfg.dataset.tooth_direction_tooth_key_aliases,
+                occlusal_key_aliases=module_cfg.dataset.tooth_direction_occlusal_key_aliases,
+                buccal_key_aliases=module_cfg.dataset.tooth_direction_buccal_key_aliases,
+            )
+            if len(val_records) > 0
+            else None
+        )
+        data_root_info = str(data_root)
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=module_cfg.dataset.batch_size,
+        shuffle=module_cfg.dataset.shuffle_train,
+        num_workers=module_cfg.dataset.num_workers,
+        pin_memory=module_cfg.dataset.pin_memory,
+        drop_last=module_cfg.dataset.drop_last_train,
+        collate_fn=collate_case_batch,
+    )
+    val_loader = (
+        DataLoader(
+            val_ds,
+            batch_size=module_cfg.dataset.batch_size,
+            shuffle=False,
+            num_workers=module_cfg.dataset.num_workers,
+            pin_memory=module_cfg.dataset.pin_memory,
+            drop_last=False,
+            collate_fn=collate_case_batch,
+        )
+        if val_ds is not None
+        else None
+    )
+
+    info = {
+        "data_root": data_root_info,
+        "source": module_cfg.dataset.source,
+        "total_cases": len(records),
+        "train_cases": len(train_records),
+        "val_cases": len(val_records),
+        "revision_filename": module_cfg.dataset.revision_filename,
+        "tooth_ids_order": _require_preprocess_tooth_order(preprocess_cfg),
+        "preprocess_hash": preprocess_hash,
+        "use_tooth_directions": bool(module_cfg.dataset.use_tooth_directions),
+        "xyz_location_mode": str(module_cfg.dataset.xyz_location_mode),
+        "revision_location_mode": str(module_cfg.dataset.revision_location_mode),
+        "tooth_directions_location_mode": str(
+            module_cfg.dataset.tooth_directions_location_mode
+        ),
+        "tooth_directions_dir_name": module_cfg.dataset.tooth_directions_dir_name,
+        "tooth_directions_filename": module_cfg.dataset.tooth_directions_filename,
+        "direction_aliases": {
+            "tooth": list(module_cfg.dataset.tooth_direction_tooth_key_aliases),
+            "occlusal": list(module_cfg.dataset.tooth_direction_occlusal_key_aliases),
+            "buccal": list(module_cfg.dataset.tooth_direction_buccal_key_aliases),
+        },
+    }
+    return train_loader, val_loader, info
+
+
+def build_inference_loader(
+    module_cfg: ModuleConfig,
+    base_dir: Optional[Path] = None,
+) -> Tuple[DataLoader, Dict[str, object]]:
+    """
+    Build input-only dataloader for real inference without target revisions.
+
+    Data source modes:
+    - `dataset.source='raw'`: parse `xyz_obs/*.xyz` on-the-fly.
+    - `dataset.source='precomputed'`: load cached `.pt` inputs.
+
+    Args:
+        module_cfg: Full YAML configuration.
+        base_dir: Optional base directory for resolving relative
+            `dataset.data_root` / `dataset.precomputed_root`.
+
+    Returns:
+        Tuple `(loader, info_dict)` where:
+        - `loader`: DataLoader over input-only items
+        - `info_dict`: summary metadata:
+            - `data_root`
+            - `source` (`raw|precomputed`)
+            - `total_cases`
+            - `tooth_ids_order`
+            - `preprocess_hash`
+
+    Raises:
+        RuntimeError: If no input cases are found.
+    """
+    preprocess_cfg = _resolve_preprocess_cfg(module_cfg)
+    _validate_delta_center_contract(preprocess_cfg)
+    direction_hash_payload = build_direction_hash_payload(module_cfg)
+    preprocess_hash = compute_preprocess_hash(
+        preprocess_cfg,
+        direction_hash_payload=direction_hash_payload,
+    )
+
+    if module_cfg.dataset.source == "precomputed":
+        precomputed_root = Path(module_cfg.dataset.precomputed_root)
+        if not precomputed_root.is_absolute() and base_dir is not None:
+            precomputed_root = (base_dir / precomputed_root).resolve()
+
+        records = discover_precomputed_records(
+            precomputed_root=precomputed_root,
+            revision_filename=module_cfg.dataset.revision_filename,
+            case_ids=module_cfg.dataset.case_ids,
+            max_cases=module_cfg.dataset.max_cases,
+        )
+        if len(records) == 0:
+            raise RuntimeError(
+                "No precomputed samples found. Check dataset.precomputed_root/revision/case_ids. "
+                f"Resolved precomputed_root={precomputed_root}"
+            )
+        expected_hash = module_cfg.dataset.expected_preprocess_hash or preprocess_hash
+        ds = PrecomputedInputDataset(
+            records=records,
+            expected_preprocess_hash=expected_hash,
+            enforce_preprocess_hash=module_cfg.dataset.enforce_preprocess_hash,
+            use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+        )
+        data_root_info = str(precomputed_root)
+    else:
+        data_root = Path(module_cfg.dataset.data_root)
+        if not data_root.is_absolute() and base_dir is not None:
+            data_root = (base_dir / data_root).resolve()
+
+        records = discover_input_case_records(
+            data_root=data_root,
+            xyz_dir_name=module_cfg.dataset.xyz_dir_name,
+            xyz_location_mode=module_cfg.dataset.xyz_location_mode,
+            revisions_dir_name=module_cfg.dataset.revisions_dir_name,
+            use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+            tooth_directions_dir_name=module_cfg.dataset.tooth_directions_dir_name,
+            tooth_directions_location_mode=module_cfg.dataset.tooth_directions_location_mode,
+            tooth_directions_filename=module_cfg.dataset.tooth_directions_filename,
+            tooth_directions_required=module_cfg.dataset.tooth_directions_required,
+            recursive_case_search=module_cfg.dataset.recursive_case_search,
+            case_ids=module_cfg.dataset.case_ids,
+            max_cases=module_cfg.dataset.max_cases,
+        )
+        if len(records) == 0:
+            raise RuntimeError(
+                "No input cases found. Check data_root/xyz_dir settings. "
+                f"Resolved data_root={data_root}"
+            )
+        ds = ParsedInputDataset(
+            records=records,
+            preprocess_cfg=preprocess_cfg,
+            use_tooth_directions=module_cfg.dataset.use_tooth_directions,
+            tooth_directions_required=module_cfg.dataset.tooth_directions_required,
+            tooth_key_aliases=module_cfg.dataset.tooth_direction_tooth_key_aliases,
+            occlusal_key_aliases=module_cfg.dataset.tooth_direction_occlusal_key_aliases,
+            buccal_key_aliases=module_cfg.dataset.tooth_direction_buccal_key_aliases,
+        )
+        data_root_info = str(data_root)
+
+    loader = DataLoader(
+        ds,
+        batch_size=module_cfg.dataset.batch_size,
+        shuffle=module_cfg.dataset.shuffle_train,
+        num_workers=module_cfg.dataset.num_workers,
+        pin_memory=module_cfg.dataset.pin_memory,
+        drop_last=False,
+        collate_fn=collate_case_batch,
+    )
+    info = {
+        "data_root": data_root_info,
+        "source": module_cfg.dataset.source,
+        "total_cases": len(records),
+        "tooth_ids_order": _require_preprocess_tooth_order(preprocess_cfg),
+        "preprocess_hash": preprocess_hash,
+        "use_tooth_directions": bool(module_cfg.dataset.use_tooth_directions),
+        "xyz_location_mode": str(module_cfg.dataset.xyz_location_mode),
+        "tooth_directions_location_mode": str(
+            module_cfg.dataset.tooth_directions_location_mode
+        ),
+        "tooth_directions_dir_name": module_cfg.dataset.tooth_directions_dir_name,
+        "tooth_directions_filename": module_cfg.dataset.tooth_directions_filename,
+        "direction_aliases": {
+            "tooth": list(module_cfg.dataset.tooth_direction_tooth_key_aliases),
+            "occlusal": list(module_cfg.dataset.tooth_direction_occlusal_key_aliases),
+            "buccal": list(module_cfg.dataset.tooth_direction_buccal_key_aliases),
+        },
+    }
+    return loader, info

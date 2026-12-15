@@ -1,0 +1,6 @@
+numpy==2.2.6
+PyYAML==6.0.3
+matplotlib==3.10.8
+pandas==2.3.3
+iopath==0.1.10
+tqdm==4.67.3

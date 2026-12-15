@@ -1,0 +1,19 @@
+# Offline dataset: keep original _0/_1 samples and add two mild SE(2) variants to train only.
+source:
+  root: ../inputs/dataset
+  split_file: ../inputs/splits/patient_seed42_85_15_0.json
+  manifest_file: ../inputs/splits/patient_seed42_85_15_0.manifest.json
+
+output:
+  root: ../runs/generated-articulation
+  split_file: splits/patient_seed42_85_15_0_se2_6deg_3mm_k2.json
+  manifest_file: splits/patient_seed42_85_15_0_se2_6deg_3mm_k2.manifest.json
+
+generation:
+  seed: 42 # Deterministic seed; each variant uses SHA256(seed|case|index).
+  variants_per_train_case: 2 # Add _aug01 and _aug02 alongside _0 and legacy _1.
+  max_rotation_deg: 6.0 # Upper-jaw rotation around Z sampled uniformly from [-6, +6] degrees.
+  max_translation_mm: 3.0 # tx and ty sampled independently and uniformly from [-3, +3] mm; tilt and dz are zero.
+  min_retained_fraction: 0.8 # Redraw if fewer than 80% of upper-jaw pixels remain inside the frame.
+  max_attempts: 20 # Maximum redraw attempts per variant.
+  workers: 8 # Number of CPU workers for independent cases.

@@ -1,0 +1,203 @@
+pipeline:
+  run_prepare: false
+  run_train: true
+  run_predict: false
+  run_fdi_assignment: false
+  run_evaluate: true
+prepare:
+  resume: false
+  write_metadata: true
+  workers: 1
+input:
+  expected_channels: 3
+  grayscale_policy: replicate
+  rgba_policy: drop_alpha
+  normalize:
+    enabled: auto
+    # percentile estimates bounds from valid pixels using percentile_low/high. fixed requires fixed_min and fixed_max.
+    mode: percentile
+    # uint8 is the supported output type. Disabling normalization requires uint8 input.
+    output_dtype: uint8
+    percentile_low: 1
+    percentile_high: 99
+    fixed_min: null
+    fixed_max: null
+    background_value: 0
+data:
+  cases_root: inputs/stage2_cylindrical_v3_gray/rendered_cases
+  case_json_name_pattern: '*.json'
+  input_image_field: file_name_hm
+  default_phi: null
+  default_theta: null
+  legend_path: inputs/stage2_cylindrical_v3_gray/legend.json
+  yolo_dataset_dir: runs/stage2_cylindrical_v3_gray/prepared_data
+  # case_name groups by case. secondary_patient_prefix and secondary_patient_id group jaw-specific names by patient.
+  split_group_mode: case_name
+  val_fraction: 0.15
+  fixed_val_cases: null
+  # all_views keeps every view; base_only skips augmented views; selected_angles reads train_angles.
+  train_view_policy: all_views
+  # With selected_angles, supply a nonempty list such as [{phi: 0, theta: 0}].
+  train_angles: null
+  # all_views, base_only or selected_angles. For selected_angles supply val_angles separately.
+  val_view_policy: all_views
+  # Validation phi/theta pairs for selected_angles, using the same list format as train_angles.
+  val_angles: null
+# Class indices must match the polygon labels and the names in the dataset YAML.
+classes:
+  names:
+    0: molar
+    1: premolar
+    2: canine
+    3: upper_central_incisor
+    4: upper_lateral_incisor
+    5: lower_incisor
+  fdi_map:
+    molar:
+    - 16
+    - 17
+    - 18
+    - 26
+    - 27
+    - 28
+    - 36
+    - 37
+    - 38
+    - 46
+    - 47
+    - 48
+    premolar:
+    - 14
+    - 15
+    - 24
+    - 25
+    - 34
+    - 35
+    - 44
+    - 45
+    canine:
+    - 13
+    - 23
+    - 33
+    - 43
+    upper_central_incisor:
+    - 11
+    - 21
+    upper_lateral_incisor:
+    - 12
+    - 22
+    lower_incisor:
+    - 31
+    - 32
+    - 41
+    - 42
+train:
+  model: inputs/weights/yolo26l-seg.pt
+  data: inputs/stage2_cylindrical_v3_gray/data.yaml
+  # Target image size for this stage. Larger inputs can retain finer boundaries and use more GPU memory.
+  imgsz: 1280
+  # Group compatible aspect ratios into rectangular batches to reduce padding.
+  rect: true
+  epochs: 100
+  batch: 36
+  device: 0
+  workers: 12
+  seed: 42
+  plots: true
+  cache: false
+  exist_ok: false
+  pretrained: true
+  # auto lets Ultralytics choose the optimizer and initial LR/momentum. Explicit options in 8.4.89 include
+  # SGD, MuSGD, Adam, AdamW, Adamax, NAdam, RAdam and RMSProp.
+  optimizer: auto
+  # Initial learning rate for an explicitly selected optimizer; auto can override it.
+  lr0: 0.01
+  # Final learning-rate multiplier relative to lr0 (0.01 corresponds to 1%).
+  lrf: 0.01
+  momentum: 0.937
+  weight_decay: 0.0005
+  warmup_epochs: 3.0
+  # Epochs without validation fitness improvement before early stopping; 0 disables this stop.
+  patience: 30
+  amp: true
+  box: 7.5
+  cls: 0.5
+  dfl: 1.5
+  # Training mask downsampling factor. Smaller values retain finer detail and use more memory.
+  mask_ratio: 4
+  # true combines instance IDs into one training mask; false keeps a separate mask for each instance.
+  overlap_mask: true
+  project: runs/stage2_cylindrical_v3_gray/ultralytics
+  name: train
+augment:
+  # Maximum magnitude of random in-plane rotation in degrees during training.
+  degrees: 10.0
+  translate: 0.1
+  scale: 0.1
+  shear: 0.0
+  perspective: 0.0
+  # Probability of a horizontal training flip, from 0 to 1. Check that mirror symmetry is appropriate for the labels.
+  fliplr: 0.0
+  flipud: 0.0
+  hsv_h: 0.0
+  hsv_s: 0.0
+  # Strength of random brightness variation during training.
+  hsv_v: 0.2
+  mosaic: 0.0
+  mixup: 0.0
+  copy_paste: 0.0
+  erasing: 0.0
+mask_to_polygon:
+  # Polygon simplification tolerance in pixels. Larger values reduce the number of boundary vertices.
+  epsilon_px: 1.0
+  min_area_px: 15
+  morph_close_kernel: 0
+  # largest is the only supported policy. Keep the largest surviving external contour for a tooth.
+  multi_contour_policy: largest
+  # error is the only supported policy. An unmapped foreground color stops label preparation.
+  unknown_color_policy: error
+artifacts:
+  best_weights: null
+evaluate:
+  enabled: true
+  split: val
+  weights: null
+  # Width in pixels used to compare predicted and reference mask boundaries.
+  boundary_width_px: 6
+  # Minimum confidence for custom mask metrics and overlays. The separate model.val call uses its own threshold.
+  conf: 0.25
+  iou: 0.7
+  report_path: runs/stage2_cylindrical_v3_gray/evaluation/report.json
+  save_overlay_samples: true
+  # Maximum number of visual examples requested for inspection.
+  overlay_sample_count: 50
+  overlay_dir: runs/stage2_cylindrical_v3_gray/evaluation/overlays
+predict:
+  weights: inputs/stage2_cylindrical_v3_gray/checkpoint.pt
+  images: inputs/stage2_cylindrical_v3_gray/predict_images
+  out_dir: runs/stage2_cylindrical_v3_gray/predictions
+  # Target image size for this stage. Larger inputs can retain finer boundaries and use more GPU memory.
+  imgsz: 1024
+  # Minimum detection confidence. Raising it typically removes more weak detections.
+  conf: 0.25
+  iou: 0.7
+  device: 0
+  batch: 8
+  instance_filter:
+    enabled: true
+    mask_nms_iou: 0.8
+    min_visible_pixels: 32
+    min_retained_fraction: 0.01
+  save_overlay: true
+  # Maximum number of visual examples requested for inspection.
+  overlay_sample_count: null
+fdi_assignment:
+  enabled: false
+  method: sequence_dp
+  mask_nms_iou: 0.8
+  min_mask_area: 50
+experiment:
+  train_data: inputs/stage2_cylindrical_v3_gray/data.yaml
+  custom_eval_data: inputs/stage2_cylindrical_v3_gray/data.yaml
+  output_dir: runs
+  name: stage2_cylindrical_v3_gray

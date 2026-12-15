@@ -1,0 +1,77 @@
+{
+  "pnnext_v2_aws": {
+    "recipe": "positioning/recipes/pnnext_v2_aws",
+    "package": "pnnext_v2",
+    "package_dir": "positioning/pnnext_v2"
+  },
+  "pnnext_v8_v1_aws": {
+    "recipe": "positioning/recipes/pnnext_v8_v1_aws",
+    "package": "pnnext_v8",
+    "package_dir": "positioning/pnnext_v8"
+  },
+  "pnnext_v9_v1_aws": {
+    "recipe": "positioning/recipes/pnnext_v9_v1_aws",
+    "package": "pnnext_v9",
+    "package_dir": "positioning/pnnext_v9"
+  },
+  "pnnext_v15_v1_aws": {
+    "recipe": "positioning/recipes/pnnext_v15_v1_aws",
+    "package": "pnnext_v15",
+    "package_dir": "positioning/pnnext_v15"
+  },
+  "pnnext_v15_v2_aws": {
+    "recipe": "positioning/recipes/pnnext_v15_v2_aws",
+    "package": "pnnext_v15_v4",
+    "package_dir": "positioning/pnnext_v15_v4"
+  },
+  "articulation_model_v2": {
+    "recipe": "articulation/recipes/articulation_model_v2",
+    "package": "articulation_v2",
+    "package_dir": "articulation/v2/articulation_v2"
+  },
+  "articulation_model_v1": {
+    "recipe": "articulation/recipes/articulation_model_v1",
+    "package": "articulation",
+    "package_dir": "articulation/v1/articulation"
+  },
+  "stage1_occlusal_model_v1": {
+    "recipe": "segmentation/recipes/occlusal/stage1_occlusal_model_v1",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  },
+  "stage1_occlusal_model_v2": {
+    "recipe": "segmentation/recipes/occlusal/stage1_occlusal_model_v2",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  },
+  "stage1_occlusal_model_v3": {
+    "recipe": "segmentation/recipes/occlusal/stage1_occlusal_model_v3",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  },
+  "stage1_occlusal_model_v4": {
+    "recipe": "segmentation/recipes/occlusal/stage1_occlusal_model_v4",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  },
+  "stage2_cylindrical_model_v1": {
+    "recipe": "segmentation/recipes/cylindrical/stage2_cylindrical_model_v1",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  },
+  "stage2_cylindrical_model_v2": {
+    "recipe": "segmentation/recipes/cylindrical/stage2_cylindrical_model_v2",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  },
+  "stage2_cylindrical_v3_color": {
+    "recipe": "segmentation/recipes/cylindrical/stage2_cylindrical_v3_color",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  },
+  "stage2_cylindrical_v3_gray": {
+    "recipe": "segmentation/recipes/cylindrical/stage2_cylindrical_v3_gray",
+    "package": "tooth_yolo",
+    "package_dir": "segmentation/tooth_yolo"
+  }
+}

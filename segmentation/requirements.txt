@@ -1,0 +1,13 @@
+# Tooth YOLO module dependencies.
+# Install from the repository root:
+#   python -m pip install -r segmentation/requirements.txt
+
+numpy==2.2.6
+PyYAML==6.0.3
+Pillow==12.1.1
+matplotlib==3.10.8
+pandas==2.3.3
+opencv-python==5.0.0.93
+ultralytics==8.4.89
+
+scipy==1.15.3

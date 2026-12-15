@@ -1,0 +1,122 @@
+preprocessing:
+  num_teeth: 32                # Number of tooth slots per case (typically 32)
+  num_points: 1024             # Target points per tooth after preprocessing
+  use_fps: true                # Enable farthest point sampling (FPS)
+  max_candidates_fps: null     # Optional FPS speed cap; null = no cap (use all points)
+  random_start_fps: true       # Random first point for FPS
+  center_each_tooth: true      # Required in v3 delta-translation mode; keep true
+  normalize: true              # Enable coordinate normalization step
+  normalization_method: current # Normalization formula:
+                                # - current: use normalization_mode below (legacy-compatible behavior)
+                                # - minmax: (x - min) / (max - min), per axis, per case
+                                # - zscore: (x - mean) / std, per axis, per case
+  normalization_mode: fixed    # Used ONLY when normalization_method=current:
+                               # - none: no case-level scaling
+                               # - fixed: divide by fixed_scale
+                               # - unit_sphere: divide by case max radius
+  fixed_scale: 80.0            # Used ONLY for current+fixed
+  tooth_ids_order: null        # Optional explicit slot-to-tooth-id mapping
+                               # Example with brackets: tooth_ids_order: [1, 2, 3, ..., 32]
+  direction_orthonorm_mode: repair # Direction sanitation mode: off|check|repair
+                               # IMPORTANT: off disables orthogonality checks/repair only.
+                               # If direction_unit_norm=true, vectors are still rescaled to unit length.
+  direction_unit_norm: true    # Post-step unit normalization (applies even when direction_orthonorm_mode=off)
+                               # To keep raw vectors unchanged: set direction_orthonorm_mode=off and direction_unit_norm=false.
+  direction_eps_norm: 1.0e-6   # Near-zero norm threshold for direction vectors
+  direction_eps_orth: 1.0e-4   # Allowed abs(dot(occlusal, buccal)) before repair/fail
+  direction_on_fail: zero      # Invalid direction policy: zero|error
+  direction_anisotropic_policy: forbid # minmax/zscore policy: forbid|transform
+
+dataset:
+  # Precompute always reads RAW parsed folders.
+  source: raw
+  use_real_data: true
+  data_root: ../inputs/dataset
+  precomputed_root: ../inputs/precomputed/pnnext_v8   # Used later by train/inference loaders
+  enforce_preprocess_hash: true
+  expected_preprocess_hash: null
+  xyz_location_mode: subdir                  # subdir|case_root|auto for input xyz discovery
+  xyz_dir_name: xyz_obs                      # Used when xyz_location_mode includes subdir
+  revisions_dir_name: revisions              # Used when revision_location_mode includes subdir
+  revision_location_mode: subdir             # subdir|case_root|auto for revision discovery
+
+  missing_revision_target_policy: identity # Missing-revision target policy for input-present teeth: identity|ignore|error.
+                                  # identity(default): supervise explicit no-op; ignore=legacy unsupervised; error=fail fast.
+  use_tooth_directions: false                  # Enable loading occlusal/buccal vectors from JSON
+  tooth_directions_location_mode: subdir      # subdir|case_root|auto for direction JSON discovery
+  tooth_directions_dir_name: revisions        # Used when tooth_directions_location_mode includes subdir
+  tooth_directions_filename: tooth_directions.json # Direction JSON filename (or relative subpath)
+  tooth_directions_required: false             # true -> fail if direction JSON is missing/unreadable
+  tooth_direction_tooth_key_aliases: [tooth_id, tooth, id, toothId, name, label] # Tooth-id alias keys
+  tooth_direction_occlusal_key_aliases: [occlusal, occlusal_dir, occlusal_direction, occlusalVector, occlusal_vector] # Occlusal alias keys
+  tooth_direction_buccal_key_aliases: [buccal, buccal_dir, buccal_direction, buccalVector, buccal_vector] # Buccal alias keys
+  recursive_case_search: true
+  case_ids: null                               # Example with brackets: case_ids: ["EXAMPLE_CASE_1", "EXAMPLE_CASE_1"]
+  max_cases: null
+  val_fraction: 0.0                            # Not used by precompute script
+  split_seed: 7                                # Not used by precompute script
+  batch_size: 1                                # Not used by precompute script
+  num_workers: 0                               # Not used by precompute script
+  pin_memory: true                             # Not used by precompute script
+  shuffle_train: false                         # Not used by precompute script
+  drop_last_train: false                       # Not used by precompute script
+
+precompute:
+  output_root: ../inputs/precomputed/pnnext_v8        # Target folder for cached .pt files
+  overwrite: false                             # false -> skip existing files
+  write_index: true                            # write output_root/index.json
+  file_ext: pt                                 # currently only pt supported
+  save_targets: true                           # keep target_q/target_t in cached files
+
+# Unused by precompute script but kept for full ModuleConfig compatibility.
+runtime:
+  seed: 7
+
+model:
+  num_teeth: 32
+  num_points: 1024
+  encoder_dim: 256
+  pointnext_sa1_npoint: 256
+  pointnext_sa2_npoint: 64
+  pointnext_k_neighbors: 32
+  pointnext_stage_dims: [128, 256]
+  pointnext_blocks_per_stage: [2, 2]
+  pointnext_expansion_ratio: 4.0
+  pointnext_dropout: 0.1
+  d_model: 192
+  n_heads: 6
+  depth: 4
+  ff_mult: 4
+  dropout: 0.1
+  use_jaw_embedding: true
+
+loss:
+  use_pointwise: false
+  w_rot: 0.5
+  w_trans: 0.5
+  w_collision: 0.02
+  rot_mode: geodesic
+  trans_mode: l2
+  collision_margin: 0.2
+  collision_max_points_per_tooth: 256
+
+training:
+  epochs: 1
+  optimizer_name: adamw
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-4
+  optimizer_momentum: 0.9
+  optimizer_nesterov: false
+  grad_clip_norm: null
+  device: cpu
+  use_amp: false
+  log_every_n_steps: 20
+  validate_every_n_epochs: 1
+  checkpoint_dir: checkpoints
+  save_best: true
+  save_last: true
+  log_dir: train_logs
+  run_name: null
+  pointwise_warmup_start: 1
+  pointwise_warmup_epochs: 0
+  pointwise_target_weight: null # used only if loss.use_pointwise=true

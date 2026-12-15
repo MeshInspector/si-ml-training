@@ -1,0 +1,198 @@
+preprocessing:
+  num_teeth: 32
+  # Surface samples per tooth. Keep the preprocessing and model counts aligned.
+  num_points: 1024
+  # Use farthest-point sampling to spread samples across the tooth surface.
+  use_fps: true
+  max_candidates_fps: null
+  # When use_fps is true, a random starting point can change the sampled surface points across runs.
+  random_start_fps: true
+  center_each_tooth: true
+  normalize: true
+  normalization_method: current
+  normalization_mode: fixed
+  # Shared normalization scale when fixed scaling is selected. Reuse this scale for evaluation.
+  fixed_scale: 80.0
+  tooth_ids_order: null
+  direction_orthonorm_mode: false
+  direction_unit_norm: false
+  direction_eps_norm: 1.0e-06
+  direction_eps_orth: 0.0001
+  direction_on_fail: zero
+  direction_anisotropic_policy: forbid
+model:
+  num_teeth: 32
+  num_points: 1024
+  encoder_dim: 512
+  pointnext_sa1_npoint: 256
+  pointnext_sa2_npoint: 64
+  pointnext_k_neighbors: 32
+  pointnext_stage_dims:
+  - 128
+  - 256
+  pointnext_blocks_per_stage:
+  - 3
+  - 3
+  pointnext_expansion_ratio: 4.0
+  pointnext_dropout: 0.1
+  # Width of each tooth token inside the decoder.
+  d_model: 256
+  n_heads: 8
+  depth: 4
+  decoder_mode: jaw_local_global
+  global_depth: 4
+  local_jaw_block_type: conv1d
+  local_jaw_depth: 3
+  local_jaw_kernel_size: 3
+  local_jaw_dropout: 0.1
+  ff_mult: 4
+  dropout: 0.1
+  use_jaw_embedding: true
+  use_mlp_rot_head: true
+  use_mlp_trans_head: true
+  rot_head_hidden_dims:
+  - 192
+  - 256
+  - 64
+  trans_head_hidden_dims:
+  - 192
+  - 256
+  - 64
+  rot_head_use_raw_token_skip: true
+  trans_head_use_raw_token_skip: true
+  use_occlusal_direction: true
+  use_buccal_direction: true
+  use_direction_pos_mlp: true
+  direction_pos_mlp_hidden: 192
+  decoder_use_direction_token_concat: false
+  head_use_direction_skip: false
+  tanh_translation: false
+  translation_scale: 1
+  trans_head_output_init: small_normal
+  trans_head_output_init_std: 0.1
+  trans_head_zero_init: null
+loss:
+  use_pointwise: true
+  use_social_six_weighting: true
+  social_six_mul: 3.0
+  social_six_apply_to_rot: true
+  social_six_apply_to_trans: true
+  social_six_tooth_ids_upper:
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  social_six_tooth_ids_lower:
+  - 22
+  - 23
+  - 24
+  - 25
+  - 26
+  - 27
+  social_six_fallback_to_slots_if_no_labels: true
+  # Relative contribution of rotation supervision to the optimization objective.
+  w_rot: 0.3
+  # Relative contribution of translation supervision to the optimization objective.
+  w_trans: 1
+  w_collision: 0
+  # geodesic measures angular distance; cosine_square uses squared quaternion similarity (invariant to quaternion sign).
+  rot_mode: geodesic
+  # l1 penalizes absolute translation residuals; l2 uses the L2 translation loss.
+  trans_mode: l2
+  collision_margin: 0.002
+  collision_max_points_per_tooth: 256
+runtime:
+  seed: 42
+dataset:
+  # raw reads case geometry; precomputed uses cached tensors from precomputed_root.
+  source: raw
+  use_real_data: true
+  data_root: ../inputs/dataset
+  precomputed_root: ../inputs/precomputed/pnnext_v2
+  enforce_preprocess_hash: true
+  expected_preprocess_hash: null
+  xyz_location_mode: subdir
+  xyz_dir_name: xyz_obs
+  revisions_dir_name: revisions
+  revision_location_mode: subdir
+  revision_filename: Revision_2.json
+  use_tooth_directions: true
+  tooth_directions_location_mode: subdir
+  tooth_directions_dir_name: revisions
+  tooth_directions_filename: bases.json
+  tooth_directions_required: true
+  tooth_direction_tooth_key_aliases:
+  - tooth_id
+  - tooth
+  - id
+  - toothId
+  - name
+  - label
+  tooth_direction_occlusal_key_aliases:
+  - occlusal
+  - occlusal_dir
+  - occlusal_direction
+  - occlusalVector
+  - occlusal_vector
+  tooth_direction_buccal_key_aliases:
+  - buccal
+  - buccal_dir
+  - buccal_direction
+  - buccalVector
+  - buccal_vector
+  recursive_case_search: true
+  case_ids: null
+  max_cases: null
+  val_fraction: 0.1
+  split_seed: 42
+  batch_size: 24
+  num_workers: 16
+  pin_memory: true
+  shuffle_train: true
+  drop_last_train: false
+training:
+  epochs: 60
+  # adam, adamw or sgd. Momentum and Nesterov settings apply to SGD.
+  optimizer_name: adamw
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  optimizer_momentum: 0.9
+  optimizer_nesterov: false
+  grad_clip_norm: null
+  # none keeps LR constant; plateau responds to validation loss; cosine uses scheduler_t_max; step uses scheduler_step_size and scheduler_gamma.
+  scheduler_name: none
+  scheduler_patience: 5
+  scheduler_factor: 0.5
+  scheduler_min_lr: 1.0e-06
+  scheduler_t_max: null
+  scheduler_step_size: 10
+  scheduler_gamma: 0.5
+  device: cuda
+  use_amp: false
+  log_every_n_steps: 1
+  validate_every_n_epochs: 1
+  checkpoint_dir: ../runs/pnnext_v2_aws/checkpoints
+  save_best: true
+  save_last: true
+  log_dir: ../runs/pnnext_v2_aws/train_logs
+  run_name: pnnext_v2_aws
+  early_stopping_enabled: true
+  early_stopping_patience: 20
+  pointwise_warmup_start: 4
+  pointwise_warmup_epochs: 5
+  pointwise_target_weight: 100
+  # true loads explicit train/val IDs from case_split_path. Keep the same membership when comparing runs.
+  use_case_split: true
+  # External JSON with train and validation membership for the selected dataset.
+  case_split_path: ../inputs/splits/v2/training_case_split.json
+  case_split_strict: false
+  use_aug_jitter: false
+  aug_jitter_sigma: 0.0025
+  aug_jitter_clip: 0.06
+  aug_jitter_p_apply: 0.8
+  use_center_jitter: false
+  center_jitter_sigma_mm: 0.25
+  center_jitter_clip_mm: 0.75
+  center_jitter_p_apply: 0.5

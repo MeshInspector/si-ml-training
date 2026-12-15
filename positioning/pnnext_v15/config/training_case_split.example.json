@@ -1,0 +1,9 @@
+{
+  "case_id_base": "case_dir_name",
+  "train_case_ids": [
+    "EXAMPLE_TRAIN_1"
+  ],
+  "val_case_ids": [
+    "EXAMPLE_VAL_1"
+  ]
+}

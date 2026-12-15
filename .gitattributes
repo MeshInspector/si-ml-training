@@ -1,0 +1,3 @@
+**/recipes/** -text
+*.py -text
+/segmentation/tooth_yolo/predict_instance_palette.json -text

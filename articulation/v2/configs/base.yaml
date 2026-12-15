@@ -1,0 +1,192 @@
+# Base configuration for a single training run.
+# Sweep configs (experiments_*.yaml) inherit from this file and override only the factors under study.
+
+experiment:
+  name: a0_single_r18 # Single-run name and its subdirectory under output_dir.
+  seed: 42 # Seed for model initialization, training sample order, and reproducible operations.
+  output_dir: runs # Output directory relative to the articulation_v2 root.
+
+data:
+  root: ../inputs/dataset # Root directory with input PNG and JSON files.
+  split_file: ../inputs/splits/patient_seed42_85_15_0.json # Fixed patient-level split.
+  manifest_file: ../inputs/splits/patient_seed42_85_15_0.manifest.json # Companion manifest with targets, projection, FDI, and fingerprints.
+  input_size: [640, 640] # Expected PNG height and width; no resize or crop is applied.
+  channel_contract: articulation_v1 # Supported B/G/R PNG channel packing version.
+  patient_mapping_file: null # Unused when reading an existing split; kept as part of the data contract.
+
+split:
+  train: 0.85 # Original share of patient groups in train, kept for contract validation.
+  val: 0.15 # Original share of patient groups in validation.
+  test: 0.0 # No independent test set; the test subset in the split is explicitly empty.
+  seed: 42 # Seed of the existing split; the training seed does not alter it.
+  group_by: case_prefix # Patient ID is defined by the case_name prefix before the last underscore.
+
+features:
+  masks: true # Provide two independent upper/lower surface-presence masks; must be true for v2.
+  gap: false # Add signed lower-upper gap and gap-validity mask in single_encoder; unsupported for dual_jaw.
+  fdi_embedding: false # FDI embedding is intentionally disabled in v2; must remain false.
+  fdi_embedding_dim: 4 # Reserved width of legacy FDI embedding; creates no channels or parameters when false.
+  xy_coordinates: false # Legacy v1 switch; in v2 X/Y coordinates are enabled via model.position_encoding.xy_enabled.
+  depth_scale_mm: 15.0 # Divisor for (depth_mm - origin_z); fixed normalization rather than per-image min-max.
+  gap_scale_mm: 15.0 # Divisor for the input gap in millimetres in single_encoder.
+  xy_scale_mm: 41.6 # Historical compatibility field; effective dual/single X/Y scale is configured under model below.
+
+model:
+  architecture: single_encoder # single_encoder or dual_jaw; base serves as a single-encoder control.
+  backbone: resnet18 # resnet18 or resnet34; backbone is trained end-to-end.
+  pretrained: true # Initialize new runs with ImageNet weights from torchvision; resume does not download weights.
+  pool_size: 4 # AdaptiveAvgPool grid size for single_encoder (4 yields 512x4x4); unused for dual_jaw.
+  shared_dim: 512 # Shared feature dimension before independent rotation and translation heads.
+  shared_dropout: 0.1 # Dropout after the shared Linear layer; automatically disabled during evaluation.
+
+  stem_init:
+    strategy: depth_priority # depth_priority prioritizes depth channels; mean_repeat is available only as a single-stem control.
+    depth_weight_scale: 1.5 # Multiplier on mean RGB weights for each depth channel in single_encoder.
+    auxiliary_init: zeros # zeros or small_random for mask/gap/X/Y channels in single_encoder stem.
+    auxiliary_std_ratio: 0.01 # Standard deviation of small_random relative to depth-weight std; unused with zeros.
+
+  fdi_embedding_init:
+    std: 0.02 # Reserved compatibility field; FDI embedding is disabled in v2.
+
+  tooth_tokens:
+    enabled: false # Optional FDI tooth-token branch; creates no parameters and does not run when false.
+    dim: 128 # Tooth-token width after shared upper/lower projection.
+    fdi_embedding_dim: 16 # Categorical FDI embedding width inside each tooth token.
+    attention_heads: 4 # Number of heads in lightweight cross-jaw attention over tooth tokens.
+    ffn_dim: 256 # Hidden FFN width in the tooth-attention block.
+    blocks: 1 # Number of bidirectional tooth-attention blocks.
+    dropout: 0.1 # Dropout in tooth attention, FFN, and residual adapter.
+
+  rotation_representation: quaternion # quaternion outputs 4 wxyz values; rotation_6d outputs 6 values converted to a quaternion.
+  translation_scale_mm: 10.0 # Multiplier converting the three raw translation-head outputs to millimetres.
+
+  rotation_head:
+    hidden_dims: [256] # MLP hidden widths; [] means a single Linear(512, output).
+    activation: relu # relu or gelu after each hidden Linear layer.
+    dropout: 0.1 # Dropout on hidden layers of the rotation head.
+
+  translation_head:
+    hidden_dims: [256] # MLP hidden widths; final output always has three coordinates.
+    activation: relu # relu or gelu after each hidden Linear layer.
+    dropout: 0.1 # Dropout on hidden layers of the translation head.
+
+  interaction:
+    mode: conv # conv or cross_attention; applies only to dual_jaw.
+    dim: 256 # Channel width after jaw-feature projection and attention embedding width.
+    heads: 4 # Number of attention heads; dim must be divisible by heads.
+    blocks: 2 # Number of sequential bidirectional cross-attention blocks.
+    ffn_dim: 1024 # Hidden FFN width inside each attention block.
+    dropout: 0.1 # Dropout on attention output and FFN.
+    pairwise_features: false # Concatenate abs(Fu - Fl) and Fu * Fl to the fusion input at both scales.
+
+    local_correlation:
+      enabled: false # Add fine-scale local upper-to-lower matching on layer3 (40x40).
+      radius: 4 # Search radius in feature cells: 4 gives a 9x9 window (+/-8.32 mm at 0.13 mm/px).
+      projection_dim: 64 # Shared upper/lower projection width before cosine similarity.
+      temperature: 0.1 # Temperature for masked softmax over local offsets.
+
+  position_encoding:
+    relative_bias_enabled: false # Learnable 2D relative bias; valid only for dual_jaw cross_attention.
+    xy_enabled: false # Add physical X/Y coordinates: input channels for single_encoder or MLP position encoding for dual_jaw.
+    jaw_embedding_enabled: false # Add distinct learnable upper/lower embeddings; dual_jaw only.
+    attention_displacement_enabled: false # Add 4 coarse channels of expected upper-to-lower attention displacements; dual_jaw cross_attention only.
+    xy_scale_mm: 41.6 # Divisor for local physical X/Y coordinates before feeding the model.
+
+  pooling:
+    mode: spatial_masked_avg # spatial_avg, spatial_masked_avg, or spatial_masked_attention; dual_jaw only.
+    spatial_size: 4 # Grid regions per axis; current dual_jaw implementation supports 4x4 only.
+
+loss:
+  geometry_weight: 1.0 # Weight of the primary point-position Huber loss under predicted vs target transforms.
+  rotation_weight: 0.1 # Weight of sign-invariant rotation matrix distance between R_pred and R_gt.
+  translation_weight: 0.1 # Weight of SmoothL1 loss over the three translation coordinates.
+  geometry_huber_delta_mm: 1.0 # Huber threshold/scale for the geometry loss in millimetres.
+  translation_normalization_mm: 10.0 # Divisor applied to predicted and target translations before SmoothL1.
+  translation_huber_delta_mm: 10.0 # Physical Huber threshold for translation in mm; beta = delta / normalization.
+  train_points: 1024 # Maximum deterministically sampled upper-jaw points per sample during training.
+  eval_points: 4096 # Maximum upper-jaw points per sample during validation and evaluation.
+
+  geometry_contact_weighting:
+    enabled: false # Upweight geometry loss near points with small absolute ground-truth vertical gap.
+    alpha: 3.0 # Maximum weight boost added to base weight 1 near zero ground-truth gap.
+    sigma_mm: 0.75 # Gaussian width over ground-truth gap in millimetres.
+
+  signed_gap:
+    enabled: false # Compare predicted and ground-truth vertical gap via differentiable grid_sample.
+    weight: 0.1 # Weight of the signed-gap component in total loss when enabled.
+    huber_delta_mm: 1.0 # Huber threshold/scale for signed gap in millimetres.
+
+  penetration:
+    enabled: false # Explicitly penalize predicted vertical penetration regardless of ground-truth gap.
+    weight: 0.1 # Weight of the penetration component in total loss when enabled.
+    tolerance_mm: 0.1 # Ignore negative gap within numerical tolerance when scoring penetration.
+    huber_delta_mm: 1.0 # Huber threshold/scale for penetration depth in millimetres.
+
+train:
+  epochs: 100 # Maximum number of full epochs.
+  batch_size: 80 # Microbatch size for a single base run.
+  gradient_accumulation_steps: 1 # Microbatches per optimizer update; effective batch = batch_size * steps.
+  num_workers: 8 # DataLoader worker processes; 0 loads data in the main process.
+  optimizer: adamw # Supported optimizer is AdamW.
+  learning_rate: 0.0006 # Peak learning rate after warm-up.
+  weight_decay: 0.0001 # Decoupled weight decay for AdamW.
+  warmup_epochs: 5 # Number of linear learning-rate warm-up epochs.
+  scheduler: cosine # Cosine learning-rate decay after warm-up.
+  min_learning_rate: 0.000001 # Lower bound of the cosine schedule.
+  precision: amp # amp uses BF16 when supported, otherwise FP16; validation/evaluate/predict always run in FP32.
+  gradient_clip_norm: 1.0 # Maximum global L2 gradient norm before the optimizer step.
+  early_stopping_patience: 20 # Completed epochs without validation case-mean improvement before stopping.
+  log_every_steps: 20 # Interval in optimizer update attempts between training-loss log lines.
+  gpu_preprocessing: true # Decode PNGs in workers and build metric features via batched GPU operations.
+  device: auto # auto selects CUDA when available; cpu and cuda:0 are also accepted.
+
+augmentation:
+  upper_inplane:
+    enabled: false # Enable coherent small SE(2) in-plane warp of the upper jaw only.
+    probability: 0.5 # Per-sample probability of attempting the augmentation during training.
+    max_rotation_deg: 5.0 # Maximum absolute upper-jaw rotation around the Z axis in degrees.
+    max_translation_mm: 2.0 # Maximum absolute independent upper-jaw shift along X and Y in mm.
+    min_retained_fraction: 0.8 # Minimum fraction of upper-jaw pixels that must remain inside the frame.
+    max_attempts: 4 # Maximum sampling attempts before falling back to the unperturbed sample.
+
+  upper_depth_shift:
+    enabled: false # Training-only shift of the upper jaw along Z rays; masks, FDI, and quaternion stay unchanged.
+    probability: 0.5 # Probability of applying an independent Z shift to a training sample.
+    max_translation_mm: 3.0 # dz sampled uniformly from [-max, +max] mm; target updated as t_new = t - R * [0, 0, dz].
+
+  tooth_dropout:
+    enabled: false # Training-only simulation of missing teeth without removing them from geometry supervision.
+    probability: 0.30 # Per-epoch probability of requesting tooth dropout on a training sample.
+
+    jaw_probabilities:
+      upper: 0.45 # Selection weight for dropping teeth on the upper jaw only.
+      lower: 0.45 # Selection weight for dropping teeth on the lower jaw only.
+      both: 0.10 # Selection weight for simultaneous dropout (eligible only when both jaws can drop teeth).
+
+    count_probabilities: [0.60, 0.30, 0.10] # P(1), P(2), P(3) dropped teeth; ineligible counts are masked and renormalized.
+
+    tooth_type_weights:
+      incisor: 1.0 # Relative weight for FDI numbers ending in 1-2.
+      canine: 1.0 # Relative weight for FDI numbers ending in 3.
+      premolar: 1.0 # Relative weight for FDI numbers ending in 4-5.
+      molar: 1.0 # Relative weight for FDI numbers ending in 6-8.
+
+    fdi_weight_overrides: {} # Per-FDI multipliers, e.g. {"18": 0.0, "16": 2.0}; 0 forbids selecting that tooth.
+    contiguous_probability: 0.70 # Probability of dropping a contiguous arch window; falls back to weighted independent draws.
+    min_remaining_teeth: 10 # Minimum distinct teeth that must remain visible on an affected jaw.
+    min_pixels_per_tooth: 64 # Minimum visible pixel area for a tooth to be eligible for dropout.
+
+evaluation:
+  split: val # Partition used by standalone evaluate; train always selects checkpoints on val.
+  checkpoint_metric: case_mean_surface_error_mm # Primary metric for best-checkpoint selection and early stopping.
+  penetration_tolerance_mm: 0.1 # Fixed evaluation collision threshold, independent of loss.penetration.tolerance_mm.
+
+  bootstrap:
+    enabled: true # Compute paired confidence intervals during final evaluation.
+    unit: patient # Resample whole patient groups rather than individual samples or points.
+    repeats: 2000 # Number of bootstrap resamples.
+    confidence: 0.95 # Confidence interval level.
+    seed: 42 # Bootstrap RNG seed, independent of the training seed.
+
+logging:
+  tensorboard: true # Write train and validation scalars to TensorBoard.

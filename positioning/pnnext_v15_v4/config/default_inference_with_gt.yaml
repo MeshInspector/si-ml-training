@@ -1,0 +1,165 @@
+preprocessing:
+  num_teeth: 32                # Number of tooth slots per case (usually 32).
+  num_points: 1024             # Number of sampled points per tooth after preprocessing.
+  use_fps: true                # true -> use farthest point sampling; false -> non-FPS sampling path.
+  max_candidates_fps: null     # Optional FPS candidate cap for speed; null = use all source points.
+  random_start_fps: true       # true -> random first FPS seed point.
+  center_each_tooth: true      # true -> subtract per-tooth centroid before encoder.
+  normalize: true              # true -> apply case-level normalization.
+  normalization_method: current # Normalization family: current|minmax|zscore.
+  normalization_mode: fixed    # Used only for normalization_method=current: none|fixed|unit_sphere.
+  fixed_scale: 80.0            # Used only for current+fixed normalization mode.
+  tooth_ids_order: null        # Explicit slot->tooth-id mapping; null -> Reference default 1..num_teeth.
+  direction_orthonorm_mode: repair # Direction sanitation mode: off|check|repair.
+                               # IMPORTANT: off disables orthogonality checks/repair only.
+                               # If direction_unit_norm=true, vectors are still rescaled to unit length.
+  direction_unit_norm: true    # Post-step unit normalization (applies even when direction_orthonorm_mode=off).
+                               # To keep raw vectors unchanged: set direction_orthonorm_mode=off and direction_unit_norm=false.
+  direction_eps_norm: 1.0e-6   # Near-zero norm threshold for direction vectors.
+  direction_eps_orth: 1.0e-4   # Allowed abs(dot(occlusal, buccal)) before repair/fail.
+  direction_on_fail: zero      # Invalid direction policy: zero|error.
+  direction_anisotropic_policy: forbid # minmax/zscore policy: forbid|transform.
+
+model:
+  num_teeth: 32                # Must match preprocessing.num_teeth.
+  num_points: 1024             # Must match preprocessing.num_points.
+  encoder_dim: 256             # PointNext encoder output feature dimension per tooth.
+  pointnext_sa1_npoint: 256    # PointNext stage-1 centroid count.
+  pointnext_sa2_npoint: 64     # PointNext stage-2 centroid count.
+  pointnext_k_neighbors: 32    # KNN size in PointNext set-abstraction stages.
+  pointnext_stage_dims: [128, 256] # PointNext stage output dims.
+  pointnext_blocks_per_stage: [2, 2] # PointNext residual block counts per stage.
+  pointnext_expansion_ratio: 4.0 # PointNext residual MLP expansion ratio.
+  pointnext_dropout: 0.1       # PointNext encoder dropout.
+  d_model: 192                 # Transformer token/channel width in decoder.
+  n_heads: 6                   # Number of attention heads; d_model must be divisible by n_heads.
+  depth: 4                     # Legacy decoder depth (used only with decoder_mode=legacy_transformer).
+  decoder_mode: jaw_local_global # Decoder mode: legacy_transformer|jaw_local_global.
+  global_depth: 2              # Global transformer depth in jaw_local_global mode.
+  # A) Spatial Bias global attention (v1):
+  # - Works ONLY with decoder_mode=jaw_local_global.
+  # - Applies only on global attention path (local_jaw_* blocks are unchanged).
+  global_attention_mode: standard # standard|spatial_bias
+  spatial_bias_feature_mode: dist_only # dist_only|dist_samejaw
+  spatial_bias_hidden: 16       # Hidden width of spatial-bias MLP.
+  spatial_bias_init_scale: 0.0  # Init for learnable alpha in: scores = qk + alpha * bias.
+  # B) Jaw Tokens (v1):
+  use_jaw_tokens: false
+  jaw_token_init_mode: pooled_plus_learned # pooled_plus_learned|learned_only
+  jaw_tokens_to_heads: true
+  jaw_token_head_fusion: concat # concat|none (concat requires jaw_tokens_to_heads=true)
+  # C) Bite Features (v1):
+  use_bite_features: false
+  bite_feature_mode: signed_cm_delta # signed_cm_delta
+  bite_feature_hidden: 128
+  local_jaw_block_type: conv1d # Jaw-local block type: conv1d|none.
+  local_jaw_depth: 2           # Number of jaw-local blocks per jaw.
+  local_jaw_kernel_size: 3     # Conv1d kernel size for jaw-local blocks.
+  local_jaw_dropout: 0.1       # Dropout probability inside jaw-local blocks.
+  ff_mult: 4                   # Feed-forward expansion multiplier in decoder blocks.
+  dropout: 0.1                 # Dropout used in transformer/decoder layers.
+  use_jaw_embedding: true      # true -> add upper/lower jaw embedding into tooth tokens.
+  use_mlp_rot_head: false      # false -> linear rotation head; true -> MLP rotation head.
+  use_mlp_trans_head: false    # false -> linear translation head; true -> MLP translation head.
+  rot_head_hidden_dims: [192, 192]   # Hidden dims for rotation MLP head (if enabled).
+  trans_head_hidden_dims: [192, 192] # Hidden dims for translation MLP head (if enabled).
+  rot_head_use_raw_token_skip: false # true -> rot head uses concat(hidden, raw_token=[tooth_code, center_xyz]).
+  trans_head_use_raw_token_skip: false # true -> trans head uses concat(hidden, raw_token=[tooth_code, center_xyz]).
+  use_occlusal_direction: false # Direction feature: include occlusal vector from JSON.
+  use_buccal_direction: false   # Direction feature: include buccal vector from JSON.
+  use_direction_pos_mlp: false  # Add separate dir_pos_mlp branch to decoder tokens.
+  direction_pos_mlp_hidden: 192 # Hidden width of dir_pos_mlp (used when enabled).
+  decoder_use_direction_token_concat: false # true -> append directions into decoder raw token.
+  head_use_direction_skip: false # true -> append directions into head skip token.
+  tanh_translation: false      # true -> apply tanh before translation scaling.
+  translation_scale: 0.05      # Final scalar multiplier for translation branch output.
+  trans_head_output_init: default # Translation output init: default|zero|small_normal.
+  trans_head_output_init_std: 0.001 # Std for small_normal init mode.
+  trans_head_zero_init: null   # Legacy alias: true->zero, false->default (prefer null in new configs).
+
+loss:
+  use_pointwise: false         # true -> include pointwise term during with-GT loss reporting.
+  use_bite_tight: false        # Enable cross-jaw bite-tight penalty (requires training.bite_tight_target_weight > 0).
+  w_rot: 0.5                   # Rotation loss weight.
+  w_trans: 0.5                 # Translation loss weight.
+  w_collision: 0.02            # Collision loss weight.
+  bite_eps_mm: 0.10            # Allowed tightening vs GT before bite penalty starts.
+  bite_c_min_mm: 0.10          # Absolute floor for target clearance (safety prior, mm).
+  bite_candidate_m: 2          # Candidate pairing: nearest M per side.
+  bite_top_k_pairs: 4          # Keep top-k violating candidate pairs in bite reduction.
+  bite_pair_nn_k: 8            # Pair proxy: mean over k-smallest symmetric NN distances.
+  bite_max_points_per_tooth: 128 # Deterministic point cap per tooth for bite proxy speed.
+  rot_mode: geodesic           # Rotation loss type: geodesic|cosine_square.
+  trans_mode: l2               # Translation loss type: l1|l2.
+  collision_margin: 0.2        # Collision penalty margin in normalized space.
+  collision_max_points_per_tooth: 256 # Point subsample cap per tooth for collision term.
+
+runtime:
+  seed: 42                     # Global random seed for reproducible evaluation order/sampling.
+  output_space: world          # Output center space in exported JSON: normalized|world.
+  export_revision_json: true # false  # true -> export predicted transforms as GT-like revision JSON.
+  revision_json_subdir: revision_json_pred # Subfolder (inside output dir) for predicted revision JSON.
+  case_json_subdir: case_json  # Subfolder (inside output dir) for per-case inference payload JSON files.
+  export_target_revision_json: true # false # true -> also export GT/target transforms as revision JSON.
+  target_revision_json_subdir: revision_json_target # Subfolder (inside output dir) for target revision JSON.
+  use_train_snapshot: true # false    # true -> load preprocessing/model/loss from train config_snapshot.json.
+  train_run_id: "20260319_013532" # null           # Run id for snapshot/checkpoint auto-resolution (e.g., "20260319_013532").
+  config_snapshot_path: null   # Optional explicit config_snapshot.json path (overrides train_run_id path).
+  checkpoint_path: null        # Optional explicit checkpoint .pt path (overrides run-based checkpoint resolution).
+  checkpoint_kind: best        # Run-based checkpoint selector when checkpoint_path is null: best|best_task|best_task_2|last.
+  use_case_split: false        # true -> load case ids from split file and override dataset.case_ids.
+  case_split_subset: all       # Which subset to use from split file: train|val|all.
+  case_split_run_id: null      # Optional run id for resolving split file under training.log_dir.
+  case_split_path: null        # Optional explicit split-file path (highest priority).
+
+dataset:
+  source: raw                  # Data source mode: raw|precomputed.
+  use_real_data: true          # Must be true for inference_with_gt (GT revisions required).
+  data_root: ../inputs/dataset # Root folder with parsed case directories.
+  precomputed_root: ../inputs/precomputed/pnnext_v15_v4 # Root folder with cached tensors when source=precomputed.
+  enforce_preprocess_hash: true # true -> validate precomputed hash against expected/current preprocessing hash.
+  expected_preprocess_hash: null # Optional explicit expected preprocess hash for precomputed mode.
+  xyz_location_mode: subdir    # subdir|case_root|auto for input xyz discovery.
+  xyz_dir_name: xyz_obs        # Used when xyz_location_mode includes subdir.
+  revisions_dir_name: revisions # Used when revision_location_mode includes subdir.
+  revision_location_mode: subdir # subdir|case_root|auto for revision discovery.
+
+  missing_revision_target_policy: identity # Missing-revision target policy for input-present teeth: identity|ignore|error.
+                                  # identity(default): supervise explicit no-op; ignore=legacy unsupervised; error=fail fast.
+  use_tooth_directions: false  # Enable loading occlusal/buccal vectors from JSON.
+  tooth_directions_location_mode: subdir # subdir|case_root|auto for direction JSON discovery.
+  tooth_directions_dir_name: revisions # Used when tooth_directions_location_mode includes subdir.
+  tooth_directions_filename: tooth_directions.json # Direction JSON filename (or relative subpath).
+  tooth_directions_required: false # true -> fail if direction JSON is missing/unreadable.
+  tooth_direction_tooth_key_aliases: [tooth_id, tooth, id, toothId, name, label] # Tooth-id alias keys.
+  tooth_direction_occlusal_key_aliases: [occlusal, occlusal_dir, occlusal_direction, occlusalVector, occlusal_vector] # Occlusal alias keys.
+  tooth_direction_buccal_key_aliases: [buccal, buccal_dir, buccal_direction, buccalVector, buccal_vector] # Buccal alias keys.
+  recursive_case_search: true  # true -> also discover nested case dirs (for variants like case/v1).
+  case_ids: null               # Optional explicit case-id list; null -> use all discovered cases.
+  max_cases: null # 8                 # Optional cap on discovered cases; null -> no cap.
+  val_fraction: 0.0            # Internal train/val split ratio; keep 0.0 to evaluate one full selected set.
+  split_seed: 42                # Seed used only when val_fraction > 0.
+  batch_size: 8                # Dataloader batch size for evaluation.
+  num_workers: 0               # Number of dataloader worker processes.
+  pin_memory: true             # true -> pin CPU memory for faster CUDA transfer.
+  shuffle_train: false         # false -> deterministic case order.
+  drop_last_train: false       # false -> keep final partial batch.
+
+training:
+  epochs: 1                    # Not used by inference; kept for shared config schema compatibility.
+  learning_rate: 1.0e-4        # Not used by inference; training-only optimizer parameter.
+  weight_decay: 1.0e-4         # Not used by inference; training-only optimizer parameter.
+  grad_clip_norm: null         # Not used by inference; training-only gradient clipping parameter.
+  device: cpu                  # Runtime device for inference: cpu|cuda|cuda:0.
+  use_amp: false               # Mixed precision flag (mostly relevant for training).
+  log_every_n_steps: 20        # Not used by inference; training logger frequency.
+  validate_every_n_epochs: 1   # Not used by inference; training validation schedule.
+  checkpoint_dir: checkpoints  # Checkpoint root used by run-based checkpoint resolution.
+  save_best: true              # Not used by inference; training checkpoint policy.
+  save_last: true              # Not used by inference; training checkpoint policy.
+  log_dir: train_logs          # Log root used by snapshot/case_split run-id resolution.
+  run_name: null               # Not used by inference; training run folder naming.
+  bite_tight_warmup_start: 4   # Not used by inference loop; kept for shared config compatibility.
+  bite_tight_warmup_epochs: 6  # Not used by inference loop; kept for shared config compatibility.
+  bite_tight_target_weight: null # Eval bite weight source when loss.use_bite_tight=true.
+

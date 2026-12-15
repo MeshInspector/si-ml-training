@@ -1,0 +1,113 @@
+experiment:
+  name: e0_resnet34_seed42
+  seed: 42
+  output_dir: ../runs/articulation_model_v1
+data:
+  root: ../inputs/dataset
+  split_file: ../inputs/splits/patient_seed42_85_15_0.json
+  input_size:
+  - 640
+  - 640
+  # Defines how the stored jaw channels are interpreted. Keep it paired with the dataset.
+  channel_contract: articulation_v1
+  patient_mapping_file: null
+split:
+  train: 0.85
+  val: 0.15
+  test: 0.0
+  seed: 42
+  group_by: case_prefix
+features:
+  masks: true
+  gap: false
+  fdi_embedding: false
+  fdi_embedding_dim: 4
+  xy_coordinates: false
+  # Scale used to normalize physical depth before it enters the network.
+  depth_scale_mm: 15.0
+  gap_scale_mm: 15.0
+  xy_scale_mm: 41.6
+model:
+  # resnet18 or resnet34. The deeper backbone increases compute and changes checkpoint shapes.
+  backbone: resnet34
+  # Use the configured pretrained backbone initialization.
+  pretrained: true
+  pool_size: 4
+  shared_dim: 512
+  shared_dropout: 0.1
+  stem_init:
+    # depth_priority initializes depth filters from the RGB-channel mean and initializes auxiliary channels separately.
+    # mean_repeat copies that mean to every input channel, scaled by 3 / channel count.
+    strategy: depth_priority
+    # Positive multiplier on the RGB mean filter for depth channels under depth_priority.
+    depth_weight_scale: 1.5
+    # Under depth_priority: zeros starts auxiliary channels silent; small_random samples Gaussian weights.
+    auxiliary_init: zeros
+    # For small_random only: auxiliary standard deviation as a fraction of the depth-filter standard deviation.
+    auxiliary_std_ratio: 0.01
+  fdi_embedding_init:
+    std: 0.02
+  # quaternion predicts four values and normalizes them; rotation_6d predicts six and constructs a rotation matrix.
+  rotation_representation: quaternion
+  # Multiply the translation head output by this factor to obtain millimetres.
+  translation_scale_mm: 10.0
+  rotation_head:
+    hidden_dims:
+    - 256
+    # relu or gelu between hidden layers of the rotation head.
+    activation: relu
+    dropout: 0.1
+  translation_head:
+    hidden_dims:
+    - 256
+    # relu or gelu between hidden layers of the translation head.
+    activation: relu
+    dropout: 0.1
+loss:
+  # Contribution of transformed surface-point error to the training objective.
+  geometry_weight: 1.0
+  rotation_weight: 0.1
+  translation_weight: 0.1
+  geometry_huber_delta_mm: 1.0
+  translation_normalization_mm: 10.0
+  # Transition from quadratic to linear translation penalty, in mm before normalization.
+  translation_huber_delta_mm: 10.0
+  # Number of surface points sampled for the training geometry loss.
+  train_points: 1024
+  # Surface-point budget for evaluation. Keep fixed for comparable validation results.
+  eval_points: 4096
+train:
+  epochs: 100
+  batch_size: 80
+  num_workers: 8
+  # adamw is the only optimizer implemented by this trainer.
+  optimizer: adamw
+  learning_rate: 0.0006
+  weight_decay: 0.0001
+  warmup_epochs: 5
+  # cosine decays the learning rate toward min_learning_rate after warmup. Only cosine is supported.
+  scheduler: cosine
+  min_learning_rate: 1.0e-06
+  # amp enables automatic mixed precision; fp32 uses full precision.
+  precision: amp
+  gradient_clip_norm: 1.0
+  early_stopping_patience: 20
+  log_every_steps: 20
+  gpu_preprocessing: true
+  device: auto
+augmentation:
+  enabled: false
+evaluation:
+  # train, val or test. Choose a nonempty partition in the supplied split manifest.
+  split: val
+  # Case-level validation metric used to select the main best checkpoint.
+  checkpoint_metric: case_mean_surface_error_mm
+  bootstrap:
+    enabled: true
+    # patient resamples whole patient groups for confidence intervals. It is the only supported unit.
+    unit: patient
+    repeats: 2000
+    confidence: 0.95
+    seed: 42
+logging:
+  tensorboard: true

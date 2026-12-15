@@ -1,0 +1,185 @@
+experiment:
+  name: a2_conv_xy_upper_6deg_3mm_seed42
+  seed: 42
+  output_dir: ../runs/articulation
+data:
+  root: ../inputs/dataset
+  split_file: ../inputs/splits/patient_seed42_85_15_0.json
+  # Companion metadata describing the samples covered by the split.
+  manifest_file: ../inputs/splits/patient_seed42_85_15_0.manifest.json
+  input_size:
+  - 640
+  - 640
+  # Defines how the stored jaw channels are interpreted. Keep it paired with the dataset.
+  channel_contract: articulation_v1
+  patient_mapping_file: null
+split:
+  train: 0.85
+  val: 0.15
+  test: 0.0
+  seed: 42
+  group_by: case_prefix
+features:
+  masks: true
+  gap: false
+  fdi_embedding: false
+  fdi_embedding_dim: 4
+  xy_coordinates: false
+  # Scale used to normalize physical depth before it enters the network.
+  depth_scale_mm: 15.0
+  gap_scale_mm: 15.0
+  xy_scale_mm: 41.6
+model:
+  # single_encoder stacks jaw channels before the backbone; dual_jaw uses separate stems and a shared backbone.
+  architecture: dual_jaw
+  # resnet18 or resnet34. The deeper backbone increases compute and changes checkpoint shapes.
+  backbone: resnet34
+  # Use the configured pretrained backbone initialization.
+  pretrained: true
+  pool_size: 4
+  shared_dim: 512
+  shared_dropout: 0.1
+  # These four settings apply to single_encoder. dual_jaw uses fixed two-channel stems:
+  # depth starts at 3 times the RGB mean filter and the mask channel starts at zero.
+  stem_init:
+    # depth_priority initializes depth filters from the RGB-channel mean and initializes auxiliary channels separately.
+    # mean_repeat copies that mean to every input channel, scaled by 3 / channel count.
+    strategy: depth_priority
+    # Positive multiplier on the RGB mean filter for depth channels under depth_priority.
+    depth_weight_scale: 1.5
+    # Under depth_priority: zeros starts auxiliary channels silent; small_random samples Gaussian weights.
+    auxiliary_init: zeros
+    # For small_random only: auxiliary standard deviation as a fraction of the depth-filter standard deviation.
+    auxiliary_std_ratio: 0.01
+  fdi_embedding_init:
+    std: 0.02
+  # quaternion predicts four values and normalizes them; rotation_6d predicts six and constructs a rotation matrix.
+  rotation_representation: quaternion
+  # Multiply the translation head output by this factor to obtain millimetres.
+  translation_scale_mm: 10.0
+  rotation_head:
+    hidden_dims:
+    - 256
+    # relu or gelu between hidden layers of the rotation head.
+    activation: relu
+    dropout: 0.1
+  translation_head:
+    hidden_dims:
+    - 256
+    # relu or gelu between hidden layers of the translation head.
+    activation: relu
+    dropout: 0.1
+  interaction:
+    # conv fuses jaw features convolutionally; cross_attention exchanges information across jaws (dual_jaw only).
+    mode: conv
+    dim: 256
+    # Attention head count for cross_attention. Must divide interaction.dim (256).
+    heads: 4
+    blocks: 2
+    ffn_dim: 1024
+    dropout: 0.1
+    pairwise_features: false
+  position_encoding:
+    relative_bias_enabled: false
+    xy_enabled: true
+    jaw_embedding_enabled: false
+    attention_displacement_enabled: false
+    xy_scale_mm: 41.6
+  pooling:
+    # spatial_avg averages cells; spatial_masked_avg excludes invalid regions; spatial_masked_attention learns weights over valid regions.
+    mode: spatial_masked_avg
+    spatial_size: 4
+loss:
+  # Contribution of transformed surface-point error to the training objective.
+  geometry_weight: 1.0
+  rotation_weight: 0.1
+  translation_weight: 0.1
+  geometry_huber_delta_mm: 1.0
+  translation_normalization_mm: 10.0
+  # Transition from quadratic to linear translation penalty, in mm before normalization.
+  translation_huber_delta_mm: 10.0
+  # Number of surface points sampled for the training geometry loss.
+  train_points: 1024
+  # Surface-point budget for evaluation. Keep fixed for comparable validation results.
+  eval_points: 4096
+  geometry_contact_weighting:
+    enabled: false
+    alpha: 3.0
+    sigma_mm: 0.75
+  signed_gap:
+    enabled: false
+    weight: 0.1
+    huber_delta_mm: 1.0
+  penetration:
+    enabled: false
+    weight: 0.1
+    tolerance_mm: 0.1
+    huber_delta_mm: 1.0
+train:
+  epochs: 200
+  batch_size: 80
+  # Microbatches accumulated before one optimizer update.
+  gradient_accumulation_steps: 1
+  num_workers: 8
+  # adamw is the only optimizer implemented by this trainer.
+  optimizer: adamw
+  learning_rate: 0.0006
+  weight_decay: 0.0001
+  warmup_epochs: 5
+  # cosine decays the learning rate toward min_learning_rate after warmup. Only cosine is supported.
+  scheduler: cosine
+  min_learning_rate: 1.0e-06
+  # amp enables automatic mixed precision; fp32 uses full precision.
+  precision: amp
+  gradient_clip_norm: 1.0
+  early_stopping_patience: 40
+  log_every_steps: 20
+  gpu_preprocessing: true
+  device: auto
+augmentation:
+  upper_inplane:
+    enabled: true
+    probability: 0.5
+    max_rotation_deg: 6.0
+    max_translation_mm: 3.0
+    min_retained_fraction: 0.8
+    max_attempts: 4
+  tooth_dropout:
+    enabled: false
+    probability: 0.2
+    jaw_probabilities:
+      upper: 0.3
+      lower: 0.3
+      both: 0.4
+    count_probabilities:
+    - 0.49
+    - 0.43
+    - 0.08
+    tooth_type_weights:
+      incisor: 0.1
+      canine: 0.05
+      premolar: 0.8
+      molar: 1.0
+    fdi_weight_overrides:
+      '18': 0.0
+      '28': 0.0
+      '38': 0.0
+      '48': 0.0
+    contiguous_probability: 0.15
+    min_remaining_teeth: 10
+    min_pixels_per_tooth: 200
+evaluation:
+  # train, val or test. Choose a nonempty partition in the supplied split manifest.
+  split: val
+  # Case-level validation metric used to select the main best checkpoint.
+  checkpoint_metric: case_mean_surface_error_mm
+  penetration_tolerance_mm: 0.1
+  bootstrap:
+    enabled: true
+    # patient resamples whole patient groups for confidence intervals. It is the only supported unit.
+    unit: patient
+    repeats: 2000
+    confidence: 0.95
+    seed: 42
+logging:
+  tensorboard: true

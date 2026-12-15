@@ -1,0 +1,5 @@
+{
+  "case_id_base": "relative_to_data_root",
+  "train_case_ids": ["synthetic-train"],
+  "val_case_ids": ["synthetic-val"]
+}

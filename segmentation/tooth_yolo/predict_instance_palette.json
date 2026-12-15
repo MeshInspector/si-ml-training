@@ -1,0 +1,525 @@
+{
+  "description": "Static RGB palette used by tooth_yolo.predict for production instance masks. Background is black. Colors map to instance_id, not class or FDI.",
+  "background": {
+    "color": [
+      0,
+      0,
+      0
+    ]
+  },
+  "instances": [
+    {
+      "instance_id": 1,
+      "color": [
+        230,
+        25,
+        75
+      ]
+    },
+    {
+      "instance_id": 2,
+      "color": [
+        60,
+        180,
+        75
+      ]
+    },
+    {
+      "instance_id": 3,
+      "color": [
+        255,
+        225,
+        25
+      ]
+    },
+    {
+      "instance_id": 4,
+      "color": [
+        0,
+        130,
+        200
+      ]
+    },
+    {
+      "instance_id": 5,
+      "color": [
+        245,
+        130,
+        48
+      ]
+    },
+    {
+      "instance_id": 6,
+      "color": [
+        145,
+        30,
+        180
+      ]
+    },
+    {
+      "instance_id": 7,
+      "color": [
+        70,
+        240,
+        240
+      ]
+    },
+    {
+      "instance_id": 8,
+      "color": [
+        240,
+        50,
+        230
+      ]
+    },
+    {
+      "instance_id": 9,
+      "color": [
+        210,
+        245,
+        60
+      ]
+    },
+    {
+      "instance_id": 10,
+      "color": [
+        250,
+        190,
+        190
+      ]
+    },
+    {
+      "instance_id": 11,
+      "color": [
+        0,
+        128,
+        128
+      ]
+    },
+    {
+      "instance_id": 12,
+      "color": [
+        230,
+        190,
+        255
+      ]
+    },
+    {
+      "instance_id": 13,
+      "color": [
+        170,
+        110,
+        40
+      ]
+    },
+    {
+      "instance_id": 14,
+      "color": [
+        255,
+        250,
+        200
+      ]
+    },
+    {
+      "instance_id": 15,
+      "color": [
+        128,
+        0,
+        0
+      ]
+    },
+    {
+      "instance_id": 16,
+      "color": [
+        170,
+        255,
+        195
+      ]
+    },
+    {
+      "instance_id": 17,
+      "color": [
+        128,
+        128,
+        0
+      ]
+    },
+    {
+      "instance_id": 18,
+      "color": [
+        255,
+        215,
+        180
+      ]
+    },
+    {
+      "instance_id": 19,
+      "color": [
+        0,
+        0,
+        128
+      ]
+    },
+    {
+      "instance_id": 20,
+      "color": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "instance_id": 21,
+      "color": [
+        255,
+        99,
+        132
+      ]
+    },
+    {
+      "instance_id": 22,
+      "color": [
+        54,
+        162,
+        235
+      ]
+    },
+    {
+      "instance_id": 23,
+      "color": [
+        255,
+        206,
+        86
+      ]
+    },
+    {
+      "instance_id": 24,
+      "color": [
+        75,
+        192,
+        192
+      ]
+    },
+    {
+      "instance_id": 25,
+      "color": [
+        153,
+        102,
+        255
+      ]
+    },
+    {
+      "instance_id": 26,
+      "color": [
+        255,
+        159,
+        64
+      ]
+    },
+    {
+      "instance_id": 27,
+      "color": [
+        46,
+        204,
+        113
+      ]
+    },
+    {
+      "instance_id": 28,
+      "color": [
+        231,
+        76,
+        60
+      ]
+    },
+    {
+      "instance_id": 29,
+      "color": [
+        52,
+        152,
+        219
+      ]
+    },
+    {
+      "instance_id": 30,
+      "color": [
+        241,
+        196,
+        15
+      ]
+    },
+    {
+      "instance_id": 31,
+      "color": [
+        155,
+        89,
+        182
+      ]
+    },
+    {
+      "instance_id": 32,
+      "color": [
+        26,
+        188,
+        156
+      ]
+    },
+    {
+      "instance_id": 33,
+      "color": [
+        211,
+        84,
+        0
+      ]
+    },
+    {
+      "instance_id": 34,
+      "color": [
+        44,
+        62,
+        80
+      ]
+    },
+    {
+      "instance_id": 35,
+      "color": [
+        127,
+        140,
+        141
+      ]
+    },
+    {
+      "instance_id": 36,
+      "color": [
+        39,
+        174,
+        96
+      ]
+    },
+    {
+      "instance_id": 37,
+      "color": [
+        192,
+        57,
+        43
+      ]
+    },
+    {
+      "instance_id": 38,
+      "color": [
+        41,
+        128,
+        185
+      ]
+    },
+    {
+      "instance_id": 39,
+      "color": [
+        142,
+        68,
+        173
+      ]
+    },
+    {
+      "instance_id": 40,
+      "color": [
+        22,
+        160,
+        133
+      ]
+    },
+    {
+      "instance_id": 41,
+      "color": [
+        243,
+        156,
+        18
+      ]
+    },
+    {
+      "instance_id": 42,
+      "color": [
+        149,
+        165,
+        166
+      ]
+    },
+    {
+      "instance_id": 43,
+      "color": [
+        100,
+        30,
+        22
+      ]
+    },
+    {
+      "instance_id": 44,
+      "color": [
+        21,
+        67,
+        96
+      ]
+    },
+    {
+      "instance_id": 45,
+      "color": [
+        74,
+        35,
+        90
+      ]
+    },
+    {
+      "instance_id": 46,
+      "color": [
+        14,
+        98,
+        81
+      ]
+    },
+    {
+      "instance_id": 47,
+      "color": [
+        125,
+        102,
+        8
+      ]
+    },
+    {
+      "instance_id": 48,
+      "color": [
+        81,
+        46,
+        95
+      ]
+    },
+    {
+      "instance_id": 49,
+      "color": [
+        11,
+        83,
+        69
+      ]
+    },
+    {
+      "instance_id": 50,
+      "color": [
+        120,
+        66,
+        18
+      ]
+    },
+    {
+      "instance_id": 51,
+      "color": [
+        36,
+        113,
+        163
+      ]
+    },
+    {
+      "instance_id": 52,
+      "color": [
+        125,
+        60,
+        152
+      ]
+    },
+    {
+      "instance_id": 53,
+      "color": [
+        17,
+        122,
+        101
+      ]
+    },
+    {
+      "instance_id": 54,
+      "color": [
+        183,
+        149,
+        11
+      ]
+    },
+    {
+      "instance_id": 55,
+      "color": [
+        123,
+        36,
+        28
+      ]
+    },
+    {
+      "instance_id": 56,
+      "color": [
+        40,
+        116,
+        166
+      ]
+    },
+    {
+      "instance_id": 57,
+      "color": [
+        108,
+        52,
+        131
+      ]
+    },
+    {
+      "instance_id": 58,
+      "color": [
+        19,
+        141,
+        117
+      ]
+    },
+    {
+      "instance_id": 59,
+      "color": [
+        212,
+        172,
+        13
+      ]
+    },
+    {
+      "instance_id": 60,
+      "color": [
+        146,
+        43,
+        33
+      ]
+    },
+    {
+      "instance_id": 61,
+      "color": [
+        33,
+        97,
+        140
+      ]
+    },
+    {
+      "instance_id": 62,
+      "color": [
+        91,
+        44,
+        111
+      ]
+    },
+    {
+      "instance_id": 63,
+      "color": [
+        15,
+        120,
+        100
+      ]
+    },
+    {
+      "instance_id": 64,
+      "color": [
+        186,
+        74,
+        0
+      ]
+    }
+  ],
+  "fallback": "For instance_id values greater than the listed palette, tooth_yolo.predict.instance_color generates a deterministic non-black RGB fallback color."
+}
