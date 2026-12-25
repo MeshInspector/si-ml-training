@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directories:
+      - "/"
+      - "/articulation"
+      - "/articulation/v2"
+      - "/positioning"
+      - "/segmentation"
+    schedule:
+      interval: weekly
+    groups:
+      pip:
+        patterns:
+          - "*"
